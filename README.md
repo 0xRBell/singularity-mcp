@@ -182,6 +182,11 @@ Providers can also be edited, tested, and probed from the **Providers** tab in t
 ### Resources
 
 - `singularity://runs/{run_id}` — JSON snapshot of a **Run**'s status, output, and pending permission info; supports MCP resource subscriptions for push completion notifications.
+- `singularity://skills/orchestrate` — Embedded `singularity-orchestrate` Markdown playbook covering async fan-out/fan-in, timeout fallback handling, Session reuse, and Permission Policy rules.
+
+### Prompts
+
+- `singularity-orchestrate` — Loads the `singularity-orchestrate` playbook (with an optional `goal` argument) for multi-step or parallel ACP orchestration.
 
 ## Dashboard HTTP & SSE API
 
