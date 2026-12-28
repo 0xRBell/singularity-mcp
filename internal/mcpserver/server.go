@@ -36,11 +36,12 @@ func New(r *runner.Runner, version string) *Server {
 	}
 
 	opts := &mcp.ServerOptions{
-		Instructions: "Singularity MCP bridges Harnesses to ACP Providers. Use list_providers to discover available Providers, create_session / resume_session to run prompts, and get_run (with wait_seconds) or subscribe to singularity://runs/{run_id} for async completion.",
+		Instructions: "Singularity MCP bridges Harnesses to ACP Providers. Call list_providers before starting new work, use async: true on create_session/resume_session when running Providers in parallel, never retry create_session on timeout fallback (the Run keeps executing — follow up with get_run or subscribe to singularity://runs/{run_id}), and on waiting_permission surface dashboard_url instead of retrying or cancelling. For multi-step workflows, read singularity://skills/orchestrate or invoke the singularity-orchestrate prompt.",
 		HasTools:     true,
 		HasResources: true,
 		Capabilities: &mcp.ServerCapabilities{
-			Tools: &mcp.ToolCapabilities{},
+			Tools:   &mcp.ToolCapabilities{},
+			Prompts: &mcp.PromptCapabilities{},
 			Resources: &mcp.ResourceCapabilities{
 				Subscribe: true,
 			},
@@ -76,6 +77,7 @@ func New(r *runner.Runner, version string) *Server {
 
 	s.registerTools()
 	s.registerResources()
+	s.registerSkills()
 
 	s.wg.Add(1)
 	go s.eventLoop()

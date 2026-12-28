@@ -339,3 +339,89 @@ func TestMCPTasksHTTPLifecycle(t *testing.T) {
 		t.Fatalf("unexpected tasks/result: %+v", sc)
 	}
 }
+
+func TestMCPSkillResourceAndPrompt(t *testing.T) {
+	ctx := context.Background()
+	srv, _, _ := setupTestMCP(t, &testSpawner{})
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-harness", Version: "1.0.0"}, nil)
+	c2s, s2c := mcp.NewInMemoryTransports()
+	if _, err := srv.MCPServer().Connect(ctx, s2c, nil); err != nil {
+		t.Fatal(err)
+	}
+	cs, err := client.Connect(ctx, c2s, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+
+	// Server instructions should point clients to the skill resource and core guardrails.
+	initRes := cs.InitializeResult()
+	if initRes == nil || !strings.Contains(initRes.Instructions, orchestrateSkillResourceURI) {
+		t.Fatalf("expected server instructions to reference %s, got %+v", orchestrateSkillResourceURI, initRes)
+	}
+
+	// Concrete resource should be listed and readable as markdown.
+	listRes, err := cs.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListResources failed: %v", err)
+	}
+	foundResource := false
+	for _, r := range listRes.Resources {
+		if r.URI == orchestrateSkillResourceURI {
+			foundResource = true
+			if r.MIMEType != "text/markdown" {
+				t.Fatalf("expected text/markdown MIME type, got %q", r.MIMEType)
+			}
+		}
+	}
+	if !foundResource {
+		t.Fatalf("expected %s in ListResources, got %+v", orchestrateSkillResourceURI, listRes.Resources)
+	}
+
+	readRes, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: orchestrateSkillResourceURI})
+	if err != nil || len(readRes.Contents) == 0 {
+		t.Fatalf("ReadResource(%s) failed: %v", orchestrateSkillResourceURI, err)
+	}
+	if !strings.Contains(readRes.Contents[0].Text, "name: singularity-orchestrate") {
+		t.Fatalf("unexpected skill content: %s", readRes.Contents[0].Text)
+	}
+
+	// Prompt should be listed and return the playbook (plus optional goal message).
+	promptsRes, err := cs.ListPrompts(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListPrompts failed: %v", err)
+	}
+	foundPrompt := false
+	for _, p := range promptsRes.Prompts {
+		if p.Name == orchestrateSkillName {
+			foundPrompt = true
+		}
+	}
+	if !foundPrompt {
+		t.Fatalf("expected %s prompt in ListPrompts, got %+v", orchestrateSkillName, promptsRes.Prompts)
+	}
+
+	noGoal, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{Name: orchestrateSkillName})
+	if err != nil {
+		t.Fatalf("GetPrompt failed: %v", err)
+	}
+	if len(noGoal.Messages) != 1 {
+		t.Fatalf("expected 1 message without goal, got %d", len(noGoal.Messages))
+	}
+
+	withGoal, err := cs.GetPrompt(ctx, &mcp.GetPromptParams{
+		Name:      orchestrateSkillName,
+		Arguments: map[string]string{"goal": "run parallel code reviews"},
+	})
+	if err != nil {
+		t.Fatalf("GetPrompt with goal failed: %v", err)
+	}
+	if len(withGoal.Messages) != 2 {
+		t.Fatalf("expected 2 messages with goal, got %d", len(withGoal.Messages))
+	}
+	tc, ok := withGoal.Messages[1].Content.(*mcp.TextContent)
+	if !ok || !strings.Contains(tc.Text, "run parallel code reviews") {
+		t.Fatalf("expected goal text in second prompt message, got %#v", withGoal.Messages[1].Content)
+	}
+}
