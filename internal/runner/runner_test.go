@@ -2,6 +2,7 @@ package runner
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -720,5 +721,336 @@ func TestRunnerPersistsCatalogAcrossRestarts(t *testing.T) {
 	cat := r2.CachedCatalog("grok")
 	if cat == nil || len(cat.Models) != 2 || cat.DefaultModel != "grok-4.7" {
 		t.Fatalf("expected persisted grok catalog on fresh runner, got %+v", cat)
+	}
+}
+
+func TestRunnerAutoContinuesOnPolicyDenialCancel(t *testing.T) {
+	ctx := context.Background()
+	var promptCalls atomic.Int32
+	var secondPrompt string
+	var promptMu sync.Mutex
+
+	sp := &fakeSpawner{
+		makeAgent: func() *fakeAgent {
+			return &fakeAgent{
+				onPrompt: func(pctx context.Context, conn *acpsdk.AgentSideConnection, req acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+					n := promptCalls.Add(1)
+					if n == 1 {
+						_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+							SessionId: req.SessionId,
+							Update:    acpsdk.UpdateAgentMessageText("Starting audit...\n"),
+						})
+						// Simulate a read-only policy rejection causing provider to abort turn with StopReasonCancelled.
+						permResp, err := conn.RequestPermission(pctx, acpsdk.RequestPermissionRequest{
+							SessionId: req.SessionId,
+							ToolCall: acpsdk.ToolCallUpdate{
+								ToolCallId: "tc-shell",
+								Title:      acpsdk.PatchSet("Execute `go env GOMODCACHE`"),
+								Kind:       acpsdk.PatchSet(acpsdk.ToolKindExecute),
+							},
+							Options: []acpsdk.PermissionOption{
+								{OptionId: "allow-once", Name: "Yes", Kind: acpsdk.PermissionOptionKindAllowOnce},
+								{OptionId: "reject-once", Name: "No, and tell Grok what to do differently", Kind: acpsdk.PermissionOptionKindRejectOnce},
+							},
+						})
+						if err != nil {
+							return acpsdk.PromptResponse{}, err
+						}
+						if permResp.Outcome.Selected == nil || permResp.Outcome.Selected.OptionId != "reject-once" {
+							t.Errorf("expected reject-once under read-only, got %+v", permResp)
+						}
+						_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+							SessionId: req.SessionId,
+							Update: acpsdk.SessionUpdate{
+								ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+									ToolCallId: "tc-shell",
+									Title:      acpsdk.PatchSet("Execute `go env GOMODCACHE`"),
+									Status:     acpsdk.PatchSet(acpsdk.ToolCallStatusFailed),
+									Meta:       acpsdk.PatchSet(acpsdk.Meta{"toolNotRun": json.RawMessage(`"rejected"`)}),
+								},
+							},
+						})
+						return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonCancelled}, nil
+					}
+
+					promptMu.Lock()
+					secondPrompt = req.Prompt[0].Text.Text
+					promptMu.Unlock()
+					_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+						SessionId: req.SessionId,
+						Update:    acpsdk.UpdateAgentMessageText("Final audit report delivered."),
+					})
+					return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+				},
+			}
+		},
+	}
+
+	r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+	sess, run, err := r.CreateSession(ctx, CreateSessionParams{
+		ProviderID:       "grok",
+		Prompt:           "Perform a performance audit",
+		Cwd:              cwd,
+		PermissionPolicy: domain.PolicyReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := r.WaitForRun(ctx, run.ID, 5*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != domain.RunCompleted {
+		t.Fatalf("expected completed run after auto-continuation, got status=%q stop=%q err=%q", got.Status, got.StopReason, got.Error)
+	}
+	if !strings.Contains(got.OutputText, "Final audit report delivered.") {
+		t.Fatalf("expected final report in output_text, got %q", got.OutputText)
+	}
+	if promptCalls.Load() != 2 {
+		t.Fatalf("expected 2 prompt calls (initial + continuation), got %d", promptCalls.Load())
+	}
+
+	promptMu.Lock()
+	cont := secondPrompt
+	promptMu.Unlock()
+	if !containsAll(cont, "read-only", "Execute `go env GOMODCACHE`") {
+		t.Fatalf("expected continuation prompt to mention read-only policy and denied tool, got %q", cont)
+	}
+
+	evs, err := r.Store().ListRunEventsBySession(ctx, sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundAutoContinue := false
+	for _, ev := range evs {
+		if ev.Kind == domain.EventStatusChanged && strings.Contains(ev.PayloadJSON, `"auto_continue"`) {
+			foundAutoContinue = true
+			break
+		}
+	}
+	if !foundAutoContinue {
+		t.Fatal("expected auto_continue status_changed event persisted in run_events")
+	}
+}
+
+func TestRunnerAutoContinuesOnUnsolicitedCancelRPCError(t *testing.T) {
+	ctx := context.Background()
+	var promptCalls atomic.Int32
+
+	sp := &fakeSpawner{
+		makeAgent: func() *fakeAgent {
+			return &fakeAgent{
+				onPrompt: func(pctx context.Context, conn *acpsdk.AgentSideConnection, req acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+					if promptCalls.Add(1) == 1 {
+						return acpsdk.PromptResponse{}, acpsdk.NewRequestCancelled(map[string]any{"error": "tool interrupted"})
+					}
+					_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+						SessionId: req.SessionId,
+						Update:    acpsdk.UpdateAgentMessageText("recovered-after-rpc-cancel"),
+					})
+					return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+				},
+			}
+		},
+	}
+
+	r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+	_, run, err := r.CreateSession(ctx, CreateSessionParams{
+		ProviderID: "grok",
+		Prompt:     "inspect repo",
+		Cwd:        cwd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := r.WaitForRun(ctx, run.ID, 5*time.Second, nil)
+	if err != nil || got.Status != domain.RunCompleted || got.OutputText != "recovered-after-rpc-cancel" {
+		t.Fatalf("expected recovery after unsolicited -32800 error, got %+v err=%v", got, err)
+	}
+	if promptCalls.Load() != 2 {
+		t.Fatalf("expected 2 prompt calls, got %d", promptCalls.Load())
+	}
+}
+
+func TestRunnerAutoContinuesOnTrailingToolFailureEndTurn(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("continues when no text follows failed tool", func(t *testing.T) {
+		var promptCalls atomic.Int32
+		sp := &fakeSpawner{
+			makeAgent: func() *fakeAgent {
+				return &fakeAgent{
+					onPrompt: func(pctx context.Context, conn *acpsdk.AgentSideConnection, req acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+						if promptCalls.Add(1) == 1 {
+							_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+								SessionId: req.SessionId,
+								Update: acpsdk.SessionUpdate{
+									ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+										ToolCallId: "tc-fail",
+										Title:      acpsdk.PatchSet("grep"),
+										Status:     acpsdk.PatchSet(acpsdk.ToolCallStatusFailed),
+									},
+								},
+							})
+							return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+						}
+						_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+							SessionId: req.SessionId,
+							Update:    acpsdk.UpdateAgentMessageText("worked around grep failure"),
+						})
+						return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+					},
+				}
+			},
+		}
+
+		r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+		_, run, err := r.CreateSession(ctx, CreateSessionParams{
+			ProviderID: "grok",
+			Prompt:     "search codebase",
+			Cwd:        cwd,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.WaitForRun(ctx, run.ID, 5*time.Second, nil)
+		if err != nil || got.Status != domain.RunCompleted || got.OutputText != "worked around grep failure" {
+			t.Fatalf("unexpected run result: %+v err=%v", got, err)
+		}
+		if promptCalls.Load() != 2 {
+			t.Fatalf("expected 2 prompt calls, got %d", promptCalls.Load())
+		}
+	})
+
+	t.Run("does not continue when agent already responded in text after tool failure", func(t *testing.T) {
+		var promptCalls atomic.Int32
+		sp := &fakeSpawner{
+			makeAgent: func() *fakeAgent {
+				return &fakeAgent{
+					onPrompt: func(pctx context.Context, conn *acpsdk.AgentSideConnection, req acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+						promptCalls.Add(1)
+						_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+							SessionId: req.SessionId,
+							Update: acpsdk.SessionUpdate{
+								ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+									ToolCallId: "tc-fail-2",
+									Title:      acpsdk.PatchSet("read_file"),
+									Status:     acpsdk.PatchSet(acpsdk.ToolCallStatusFailed),
+								},
+							},
+						})
+						_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+							SessionId: req.SessionId,
+							Update:    acpsdk.UpdateAgentMessageText("File was missing, continuing anyway."),
+						})
+						return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+					},
+				}
+			},
+		}
+
+		r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+		_, run, err := r.CreateSession(ctx, CreateSessionParams{
+			ProviderID: "grok",
+			Prompt:     "read missing file",
+			Cwd:        cwd,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.WaitForRun(ctx, run.ID, 5*time.Second, nil)
+		if err != nil || got.Status != domain.RunCompleted || got.OutputText != "File was missing, continuing anyway." {
+			t.Fatalf("unexpected run result: %+v err=%v", got, err)
+		}
+		if promptCalls.Load() != 1 {
+			t.Fatalf("expected single prompt call without continuation, got %d", promptCalls.Load())
+		}
+	})
+}
+
+func TestRunnerExplicitCancelDoesNotAutoContinue(t *testing.T) {
+	ctx := context.Background()
+	started := make(chan struct{})
+	var promptCalls atomic.Int32
+
+	sp := &fakeSpawner{
+		makeAgent: func() *fakeAgent {
+			return &fakeAgent{
+				onPrompt: func(pctx context.Context, _ *acpsdk.AgentSideConnection, _ acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+					if promptCalls.Add(1) == 1 {
+						close(started)
+					}
+					<-pctx.Done()
+					return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonCancelled}, nil
+				},
+			}
+		},
+	}
+
+	r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+	_, run, err := r.CreateSession(ctx, CreateSessionParams{
+		ProviderID: "grok",
+		Prompt:     "long task",
+		Cwd:        cwd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-started
+
+	cancelled, err := r.CancelRun(ctx, run.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cancelled.Status != domain.RunCancelled {
+		t.Fatalf("expected RunCancelled, got %+v", cancelled)
+	}
+	if promptCalls.Load() != 1 {
+		t.Fatalf("expected explicit user cancel not to auto-continue, got %d prompt calls", promptCalls.Load())
+	}
+}
+
+func TestRunnerExhaustedAutoContinuationMarksInterrupted(t *testing.T) {
+	ctx := context.Background()
+	var promptCalls atomic.Int32
+
+	sp := &fakeSpawner{
+		makeAgent: func() *fakeAgent {
+			return &fakeAgent{
+				onPrompt: func(pctx context.Context, _ *acpsdk.AgentSideConnection, _ acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+					promptCalls.Add(1)
+					return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonCancelled}, nil
+				},
+			}
+		},
+	}
+
+	r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+	sess, run, err := r.CreateSession(ctx, CreateSessionParams{
+		ProviderID: "grok",
+		Prompt:     "always cancelled",
+		Cwd:        cwd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := r.WaitForRun(ctx, run.ID, 5*time.Second, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != domain.RunInterrupted {
+		t.Fatalf("expected RunInterrupted after exhausting continuations, got %+v", got)
+	}
+	if !strings.Contains(got.Error, "recovery attempts exhausted") {
+		t.Fatalf("expected diagnostic error message, got %q", got.Error)
+	}
+	if wantCalls := int32(1 + defaultMaxTurnContinuations); promptCalls.Load() != wantCalls {
+		t.Fatalf("expected %d total prompt calls, got %d", wantCalls, promptCalls.Load())
+	}
+	updatedSess, err := r.Store().GetSession(ctx, sess.ID)
+	if err != nil || updatedSess.Status != domain.SessionError {
+		t.Fatalf("expected session status error after interrupted run, got %+v err=%v", updatedSess, err)
 	}
 }

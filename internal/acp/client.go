@@ -20,6 +20,32 @@ import (
 
 const textFlushInterval = 50 * time.Millisecond
 
+const maxTrackedPassTools = 10
+
+// DeniedToolRecord records a tool permission denial observed during a single ACP Prompt pass.
+type DeniedToolRecord struct {
+	ToolName string
+	Kind     domain.PermissionKind
+	Reason   domain.PermissionResolutionReason
+	Policy   domain.PermissionPolicy
+}
+
+// FailedToolRecord records a failed, rejected, or interrupted tool call observed during a single ACP Prompt pass.
+type FailedToolRecord struct {
+	CallID   string
+	ToolName string
+	Status   string
+	Detail   string
+}
+
+// TurnPassSummary summarizes tool denials/failures and trailing assistant text for one ACP Prompt pass.
+type TurnPassSummary struct {
+	DeniedTools            []DeniedToolRecord
+	FailedTools            []FailedToolRecord
+	HadTrailingToolFailure bool
+	HadAssistantText       bool
+}
+
 type activeTurn struct {
 	acpSessionID string
 	sessionID    string
@@ -33,6 +59,14 @@ type activeTurn struct {
 	lastChecklistItems       []domain.ChecklistItem
 	hasLastChecklist         bool
 
+	passMu                  sync.Mutex
+	toolNames               map[string]string
+	passDeniedTools         []DeniedToolRecord
+	passFailedTools         []FailedToolRecord
+	passFailedCallIDs       map[string]struct{}
+	passTrailingToolFailure bool
+	passHadAssistantText    bool
+
 	bufMu          sync.Mutex
 	pendingText    strings.Builder
 	pendingThought strings.Builder
@@ -40,6 +74,111 @@ type activeTurn struct {
 	stopOnce       sync.Once
 	stopFlush      chan struct{}
 	flusherDone    chan struct{}
+}
+
+func (t *activeTurn) resetPass() {
+	t.passMu.Lock()
+	t.passDeniedTools = nil
+	t.passFailedTools = nil
+	t.passFailedCallIDs = make(map[string]struct{})
+	t.passTrailingToolFailure = false
+	t.passHadAssistantText = false
+	t.passMu.Unlock()
+}
+
+func (t *activeTurn) snapshotPass() TurnPassSummary {
+	t.passMu.Lock()
+	defer t.passMu.Unlock()
+	denied := make([]DeniedToolRecord, len(t.passDeniedTools))
+	copy(denied, t.passDeniedTools)
+	failed := make([]FailedToolRecord, len(t.passFailedTools))
+	copy(failed, t.passFailedTools)
+	return TurnPassSummary{
+		DeniedTools:            denied,
+		FailedTools:            failed,
+		HadTrailingToolFailure: t.passTrailingToolFailure,
+		HadAssistantText:       t.passHadAssistantText,
+	}
+}
+
+func (t *activeTurn) recordAssistantText(text string) {
+	if strings.TrimSpace(text) == "" {
+		return
+	}
+	t.passMu.Lock()
+	t.passHadAssistantText = true
+	t.passTrailingToolFailure = false
+	t.passMu.Unlock()
+}
+
+func (t *activeTurn) rememberToolName(callID, name string) {
+	if callID == "" || strings.TrimSpace(name) == "" {
+		return
+	}
+	t.passMu.Lock()
+	if t.toolNames == nil {
+		t.toolNames = make(map[string]string)
+	}
+	t.toolNames[callID] = strings.TrimSpace(name)
+	t.passMu.Unlock()
+}
+
+func (t *activeTurn) lookupToolName(callID string) string {
+	if callID == "" {
+		return ""
+	}
+	t.passMu.Lock()
+	defer t.passMu.Unlock()
+	return t.toolNames[callID]
+}
+
+func (t *activeTurn) recordDeniedTool(toolName string, kind domain.PermissionKind, reason domain.PermissionResolutionReason, policy domain.PermissionPolicy) {
+	if reason == domain.ReasonCancelled {
+		return
+	}
+	t.passMu.Lock()
+	if len(t.passDeniedTools) < maxTrackedPassTools {
+		t.passDeniedTools = append(t.passDeniedTools, DeniedToolRecord{
+			ToolName: strings.TrimSpace(toolName),
+			Kind:     kind,
+			Reason:   reason,
+			Policy:   policy,
+		})
+	}
+	t.passTrailingToolFailure = true
+	t.passMu.Unlock()
+}
+
+func (t *activeTurn) recordFailedTool(callID, toolName, status, detail string) {
+	t.passMu.Lock()
+	if callID != "" {
+		if t.passFailedCallIDs == nil {
+			t.passFailedCallIDs = make(map[string]struct{})
+		}
+		if _, exists := t.passFailedCallIDs[callID]; exists {
+			t.passTrailingToolFailure = true
+			t.passMu.Unlock()
+			return
+		}
+		t.passFailedCallIDs[callID] = struct{}{}
+	}
+	if len(t.passFailedTools) < maxTrackedPassTools {
+		name := strings.TrimSpace(toolName)
+		if name == "" && callID != "" {
+			name = t.toolNames[callID]
+		}
+		if name == "" {
+			name = "tool"
+		}
+		t.passFailedTools = append(t.passFailedTools, FailedToolRecord{
+			CallID:   callID,
+			ToolName: name,
+			Status:   strings.TrimSpace(status),
+			Detail:   strings.TrimSpace(detail),
+		})
+	}
+	t.passTrailingToolFailure = true
+	t.passMu.Unlock()
 }
 
 // Client implements github.com/coder/acp-go-sdk.Client with cwd confinement,
@@ -77,6 +216,8 @@ func (c *Client) SetActiveSessionTurn(ctx context.Context, acpSessionID, session
 		policy:                   policy,
 		ctx:                      ctx,
 		suppressedChecklistCalls: make(map[string]struct{}),
+		toolNames:                make(map[string]string),
+		passFailedCallIDs:        make(map[string]struct{}),
 		stopFlush:                make(chan struct{}),
 		flusherDone:              make(chan struct{}),
 	}
@@ -106,6 +247,38 @@ func (c *Client) ClearActiveSessionTurn(acpSessionID string) {
 	if t != nil {
 		c.stopAndFlushTurn(t)
 	}
+}
+
+// FlushSessionTurn flushes any buffered assistant text/thought chunks for an active ACP session turn
+// without detaching the turn.
+func (c *Client) FlushSessionTurn(acpSessionID string) {
+	c.mu.RLock()
+	t := c.turns[acpSessionID]
+	c.mu.RUnlock()
+	if t != nil {
+		c.flushTurn(t)
+	}
+}
+
+// ResetTurnPass clears per-prompt-pass failure/denial tracking before starting a new Prompt call on the turn.
+func (c *Client) ResetTurnPass(acpSessionID string) {
+	c.mu.RLock()
+	t := c.turns[acpSessionID]
+	c.mu.RUnlock()
+	if t != nil {
+		t.resetPass()
+	}
+}
+
+// SnapshotTurnPass returns the recorded tool denials/failures and trailing text state for the latest Prompt pass.
+func (c *Client) SnapshotTurnPass(acpSessionID string) TurnPassSummary {
+	c.mu.RLock()
+	t := c.turns[acpSessionID]
+	c.mu.RUnlock()
+	if t == nil {
+		return TurnPassSummary{}
+	}
+	return t.snapshotPass()
 }
 
 func (c *Client) Close() {
@@ -219,6 +392,7 @@ func (c *Client) authorizeClientOp(ctx context.Context, t *activeTurn, toolName 
 	resolved, approved := EvaluatePolicy(t.policy, kind)
 	if resolved {
 		if !approved {
+			t.recordDeniedTool(toolName, kind, domain.ReasonPolicy, t.policy)
 			c.emitEvent(ctx, t, domain.EventError, map[string]any{
 				"code":    "permission_denied",
 				"tool":    toolName,
@@ -237,6 +411,7 @@ func (c *Client) authorizeClientOp(ctx context.Context, t *activeTurn, toolName 
 		return err
 	}
 	if !dec.Approved {
+		t.recordDeniedTool(toolName, kind, dec.Reason, t.policy)
 		return fmt.Errorf("permission denied (%s) for %s", dec.Reason, toolName)
 	}
 	return nil
@@ -329,6 +504,7 @@ func (c *Client) ReadTextFile(ctx context.Context, params acpsdk.ReadTextFileReq
 	}
 	resolved, err := ResolveInCwd(t.cwd, params.Path)
 	if err != nil {
+		t.recordFailedTool("", "fs/read_text_file", "failed", err.Error())
 		c.emitEvent(ctx, t, domain.EventError, map[string]any{"code": domain.ErrorCode(err), "path": params.Path, "message": err.Error()})
 		return acpsdk.ReadTextFileResponse{}, err
 	}
@@ -346,6 +522,7 @@ func (c *Client) WriteTextFile(ctx context.Context, params acpsdk.WriteTextFileR
 	}
 	resolved, err := ResolveInCwd(t.cwd, params.Path)
 	if err != nil {
+		t.recordFailedTool("", "fs/write_text_file", "failed", err.Error())
 		c.emitEvent(ctx, t, domain.EventError, map[string]any{"code": domain.ErrorCode(err), "path": params.Path, "message": err.Error()})
 		return acpsdk.WriteTextFileResponse{}, err
 	}
@@ -373,11 +550,7 @@ func (c *Client) RequestPermission(ctx context.Context, params acpsdk.RequestPer
 	} else if v, ok := params.ToolCall.Name.Value(); ok && v != "" {
 		title = v
 	}
-	var toolKind string
-	if v, ok := params.ToolCall.Kind.Value(); ok {
-		toolKind = string(v)
-	}
-	kind := ClassifyPermissionKind(toolKind, title)
+	kind := ClassifyToolCallPermission(params.ToolCall)
 
 	resolved, approved := EvaluatePolicy(t.policy, kind)
 	if resolved {
@@ -388,6 +561,7 @@ func (c *Client) RequestPermission(ctx context.Context, params acpsdk.RequestPer
 			status = domain.PermApproved
 			optID, hasOpt = PickAllowOption(params.Options)
 		} else {
+			t.recordDeniedTool(title, kind, domain.ReasonPolicy, t.policy)
 			optID, hasOpt = PickRejectOption(params.Options)
 		}
 
@@ -443,6 +617,7 @@ func (c *Client) RequestPermission(ctx context.Context, params acpsdk.RequestPer
 			}, nil
 		}
 	}
+	t.recordDeniedTool(title, kind, dec.Reason, t.policy)
 	if dec.OptionID != "" {
 		return acpsdk.RequestPermissionResponse{
 			Outcome: acpsdk.NewRequestPermissionOutcomeSelected(acpsdk.PermissionOptionId(dec.OptionID)),
@@ -496,6 +671,7 @@ func (c *Client) SessionUpdate(ctx context.Context, params acpsdk.SessionNotific
 	case u.AgentMessageChunk != nil:
 		if u.AgentMessageChunk.Content.Text != nil {
 			text := u.AgentMessageChunk.Content.Text.Text
+			t.recordAssistantText(text)
 			t.bufMu.Lock()
 			t.pendingText.WriteString(text)
 			t.bufMu.Unlock()
@@ -511,8 +687,8 @@ func (c *Client) SessionUpdate(ctx context.Context, params acpsdk.SessionNotific
 		if u.ToolCall.Name != nil {
 			name = *u.ToolCall.Name
 		}
+		callID := string(u.ToolCall.ToolCallId)
 		if IsChecklistToolName(name) || IsChecklistToolName(u.ToolCall.Title) {
-			callID := string(u.ToolCall.ToolCallId)
 			t.checklistMu.Lock()
 			t.suppressedChecklistCalls[callID] = struct{}{}
 			t.checklistMu.Unlock()
@@ -520,6 +696,14 @@ func (c *Client) SessionUpdate(ctx context.Context, params acpsdk.SessionNotific
 				c.applyChecklistUpdate(ctx, t, items)
 			}
 			return nil
+		}
+		displayName := strings.TrimSpace(u.ToolCall.Title)
+		if displayName == "" {
+			displayName = strings.TrimSpace(name)
+		}
+		t.rememberToolName(callID, displayName)
+		if isFailureToolStatus(string(u.ToolCall.Status)) || hasToolNotRunMeta(u.ToolCall.Meta) {
+			t.recordFailedTool(callID, displayName, string(u.ToolCall.Status), extractToolContentText(u.ToolCall.Content))
 		}
 		_ = c.store.IncrementToolCalls(ctx, t.runID)
 		c.emitEvent(ctx, t, domain.EventToolCall, u.ToolCall)
@@ -553,6 +737,30 @@ func (c *Client) SessionUpdate(ctx context.Context, params acpsdk.SessionNotific
 			}
 			return nil
 		}
+		displayName := ""
+		if v, ok := u.ToolCallUpdate.Title.Value(); ok && strings.TrimSpace(v) != "" {
+			displayName = strings.TrimSpace(v)
+		} else if v, ok := u.ToolCallUpdate.Name.Value(); ok && strings.TrimSpace(v) != "" {
+			displayName = strings.TrimSpace(v)
+		}
+		if displayName != "" {
+			t.rememberToolName(callID, displayName)
+		}
+		var statusStr string
+		if st, ok := u.ToolCallUpdate.Status.Value(); ok {
+			statusStr = string(st)
+		}
+		metaVal, _ := u.ToolCallUpdate.Meta.Value()
+		if isFailureToolStatus(statusStr) || hasToolNotRunMeta(metaVal) {
+			if statusStr == "" {
+				statusStr = "failed"
+			}
+			var contentSlice []acpsdk.ToolCallContent
+			if cVal, ok := u.ToolCallUpdate.Content.Value(); ok {
+				contentSlice = cVal
+			}
+			t.recordFailedTool(callID, displayName, statusStr, extractToolContentText(contentSlice))
+		}
 		c.emitEvent(ctx, t, domain.EventToolUpdate, u.ToolCallUpdate)
 	case u.Plan != nil:
 		if items, ok := NormalizePlanEntries(u.Plan.Entries); ok {
@@ -575,6 +783,7 @@ func (c *Client) CreateTerminal(ctx context.Context, params acpsdk.CreateTermina
 	}
 	if params.Cwd != nil && *params.Cwd != "" {
 		if _, err := ResolveInCwd(t.cwd, *params.Cwd); err != nil {
+			t.recordFailedTool("", "terminal/create", "failed", err.Error())
 			c.emitEvent(ctx, t, domain.EventError, map[string]any{"code": domain.ErrorCode(err), "cwd": *params.Cwd, "message": err.Error()})
 			return acpsdk.CreateTerminalResponse{}, err
 		}
@@ -611,4 +820,42 @@ func (c *Client) CompleteElicitation(ctx context.Context, params acpsdk.Complete
 
 func (c *Client) CreateElicitation(ctx context.Context, params acpsdk.CreateElicitationRequest) (acpsdk.CreateElicitationResponse, error) {
 	return acpsdk.CreateElicitationResponse{}, fmt.Errorf("elicitation not supported")
+}
+
+func isFailureToolStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "failed", "error", "cancelled", "canceled", "denied", "rejected", "interrupted":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasToolNotRunMeta(meta acpsdk.Meta) bool {
+	if len(meta) == 0 {
+		return false
+	}
+	raw, ok := meta["toolNotRun"]
+	if !ok || len(raw) == 0 {
+		return false
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return strings.TrimSpace(s) != ""
+	}
+	return string(raw) != "null" && string(raw) != "false"
+}
+
+func extractToolContentText(items []acpsdk.ToolCallContent) string {
+	for _, item := range items {
+		if item.Content != nil && item.Content.Content.Text != nil {
+			if txt := strings.TrimSpace(item.Content.Content.Text.Text); txt != "" {
+				if len(txt) > 200 {
+					return txt[:200] + "..."
+				}
+				return txt
+			}
+		}
+	}
+	return ""
 }
