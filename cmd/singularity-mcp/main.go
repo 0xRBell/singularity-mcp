@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -11,6 +10,8 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/alecthomas/kong"
 
 	"github.com/0xRBell/singularity-mcp/internal/acp"
 	"github.com/0xRBell/singularity-mcp/internal/bridge"
@@ -25,36 +26,50 @@ import (
 
 const version = "0.1.0"
 
-func main() {
-	if len(os.Args) > 1 && os.Args[1] == "stdio" {
-		if err := runStdio(os.Args[2:]); err != nil {
-			log.Fatalf("stdio bridge failed: %v", err)
-		}
-		return
-	}
+type cli struct {
+	Config  string           `short:"c" env:"SINGULARITY_MCP_CONFIG" placeholder:"PATH" help:"Path to config.yaml."`
+	Version kong.VersionFlag `short:"v" help:"Print version and exit."`
 
-	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "serve" {
-		args = args[1:]
-	}
-	if err := runServe(args); err != nil {
-		log.Fatalf("serve failed: %v", err)
-	}
+	Serve serveCmd `cmd:"" default:"withargs" help:"Run the HTTP daemon and dashboard (default)."`
+	Stdio stdioCmd `cmd:"" help:"Bridge MCP over stdio to a running daemon."`
 }
 
-func runStdio(args []string) error {
-	fs := flag.NewFlagSet("stdio", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "Path to config.yaml")
-	daemonURL := fs.String("url", "", "Daemon MCP URL (default http://<host>:<port>/mcp)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+type serveCmd struct {
+	Host string `help:"HTTP listen host (default 127.0.0.1, env SINGULARITY_MCP_HOST)."`
+	Port int    `help:"HTTP listen port (default 4737, env SINGULARITY_MCP_PORT)."`
+}
 
-	cfgMgr, err := config.Load(*cfgPath, nil)
-	if err != nil {
-		return err
+type stdioCmd struct {
+	URL string `help:"Daemon MCP URL (default http://<host>:<port>/mcp)."`
+}
+
+func newParser(app *cli, opts ...kong.Option) (*kong.Kong, error) {
+	baseOpts := []kong.Option{
+		kong.Name("singularity-mcp"),
+		kong.Description("Local MCP-to-ACP orchestration daemon and stdio bridge."),
+		kong.UsageOnError(),
+		kong.Vars{"version": version},
 	}
-	targetURL := *daemonURL
+	return kong.New(app, append(baseOpts, opts...)...)
+}
+
+func main() {
+	var app cli
+	parser, err := newParser(&app)
+	if err != nil {
+		log.Fatalf("init cli: %v", err)
+	}
+	ctx, err := parser.Parse(os.Args[1:])
+	parser.FatalIfErrorf(err)
+	ctx.FatalIfErrorf(ctx.Run(&app))
+}
+
+func (c *stdioCmd) Run(app *cli) error {
+	cfgMgr, err := config.Load(app.Config, nil)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	targetURL := c.URL
 	if targetURL == "" {
 		targetURL = cfgMgr.BaseURL() + "/mcp"
 	}
@@ -65,21 +80,13 @@ func runStdio(args []string) error {
 	return bridge.RunStdio(ctx, targetURL, cfgMgr.Get().Server.AuthToken, os.Stdin, os.Stdout)
 }
 
-func runServe(args []string) error {
-	fs := flag.NewFlagSet("serve", flag.ExitOnError)
-	cfgPath := fs.String("config", "", "Path to config.yaml")
-	hostFlag := fs.String("host", "", "HTTP listen host (default 127.0.0.1)")
-	portFlag := fs.Int("port", 0, "HTTP listen port (default 4737)")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
-
-	cfgMgr, err := config.Load(*cfgPath, nil)
+func (c *serveCmd) Run(app *cli) error {
+	cfgMgr, err := config.Load(app.Config, nil)
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
-	if *hostFlag != "" || *portFlag > 0 {
-		cfgMgr.SetServerAddress(*hostFlag, *portFlag)
+	if c.Host != "" || c.Port > 0 {
+		cfgMgr.SetServerAddress(c.Host, c.Port)
 	}
 	cfg := cfgMgr.Get()
 
