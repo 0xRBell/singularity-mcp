@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -105,8 +106,26 @@ func flattenSelectOptions(opts acpsdk.SessionConfigSelectOptions) []domain.Confi
 	return out
 }
 
+func containsChoice(choices []domain.ConfigChoice, id string) bool {
+	for _, c := range choices {
+		if c.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func choiceIDs(choices []domain.ConfigChoice) string {
+	ids := make([]string, 0, len(choices))
+	for _, c := range choices {
+		ids = append(ids, c.ID)
+	}
+	return strings.Join(ids, ", ")
+}
+
 // ApplyModelAndEffort applies requested model and/or reasoning effort via ACP session/set_config_option.
-// Returns the latest extracted ProviderCatalog (updated if the agent returns fresh configOptions).
+// Returns the latest extracted ProviderCatalog, the latest ConfigOptions slice,
+// and an error if the provider rejects, does not support, or ignores a requested value.
 func ApplyModelAndEffort(
 	ctx context.Context,
 	conn *acpsdk.ClientSideConnection,
@@ -114,42 +133,79 @@ func ApplyModelAndEffort(
 	initialOptions []acpsdk.SessionConfigOption,
 	model string,
 	effort string,
-) domain.ProviderCatalog {
+) (domain.ProviderCatalog, []acpsdk.SessionConfigOption, error) {
 	opts := initialOptions
 	cat := ExtractCatalog(opts)
 
 	if model != "" {
+		if len(cat.Models) > 0 && !containsChoice(cat.Models, model) {
+			return cat, opts, domain.WrapError(
+				domain.ErrInvalidInput,
+				fmt.Sprintf("model %q is not available (available: %s)", model, choiceIDs(cat.Models)),
+				nil,
+			)
+		}
 		cfgID := cat.ModelConfigID
 		if cfgID == "" {
 			cfgID = "model"
 		}
-		if resp, err := conn.SetSessionConfigOption(ctx, acpsdk.SetSessionConfigOptionRequest{
+		resp, err := conn.SetSessionConfigOption(ctx, acpsdk.SetSessionConfigOptionRequest{
 			ValueId: &acpsdk.SetSessionConfigOptionValueId{
 				SessionId: acpsdk.SessionId(acpSessionID),
 				ConfigId:  acpsdk.SessionConfigId(cfgID),
 				Value:     acpsdk.SessionConfigValueId(model),
 			},
-		}); err == nil && len(resp.ConfigOptions) > 0 {
+		})
+		if err != nil {
+			return cat, opts, fmt.Errorf("failed to set model %q: %w", model, err)
+		}
+		if len(resp.ConfigOptions) > 0 {
 			opts = resp.ConfigOptions
 			cat = ExtractCatalog(opts)
+			if cat.DefaultModel != "" && cat.DefaultModel != model {
+				return cat, opts, domain.WrapError(
+					domain.ErrInvalidInput,
+					fmt.Sprintf("provider ignored model %q (active model is %q)", model, cat.DefaultModel),
+					nil,
+				)
+			}
 		}
 	}
 
 	if effort != "" {
+		if len(cat.Efforts) > 0 && !containsChoice(cat.Efforts, effort) {
+			return cat, opts, domain.WrapError(
+				domain.ErrInvalidInput,
+				fmt.Sprintf("effort %q is not available (available: %s)", effort, choiceIDs(cat.Efforts)),
+				nil,
+			)
+		}
 		cfgID := cat.EffortConfigID
 		if cfgID == "" {
 			cfgID = "reasoning_effort"
 		}
-		if resp, err := conn.SetSessionConfigOption(ctx, acpsdk.SetSessionConfigOptionRequest{
+		resp, err := conn.SetSessionConfigOption(ctx, acpsdk.SetSessionConfigOptionRequest{
 			ValueId: &acpsdk.SetSessionConfigOptionValueId{
 				SessionId: acpsdk.SessionId(acpSessionID),
 				ConfigId:  acpsdk.SessionConfigId(cfgID),
 				Value:     acpsdk.SessionConfigValueId(effort),
 			},
-		}); err == nil && len(resp.ConfigOptions) > 0 {
-			cat = ExtractCatalog(resp.ConfigOptions)
+		})
+		if err != nil {
+			return cat, opts, fmt.Errorf("failed to set effort %q: %w", effort, err)
+		}
+		if len(resp.ConfigOptions) > 0 {
+			opts = resp.ConfigOptions
+			cat = ExtractCatalog(opts)
+			if cat.DefaultEffort != "" && cat.DefaultEffort != effort {
+				return cat, opts, domain.WrapError(
+					domain.ErrInvalidInput,
+					fmt.Sprintf("provider ignored effort %q (active effort is %q)", effort, cat.DefaultEffort),
+					nil,
+				)
+			}
 		}
 	}
 
-	return cat
+	return cat, opts, nil
 }

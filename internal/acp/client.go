@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
+	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
 
@@ -16,29 +18,40 @@ import (
 	"github.com/0xRBell/singularity-mcp/internal/store"
 )
 
+const textFlushInterval = 50 * time.Millisecond
+
 type activeTurn struct {
-	sessionID string
-	runID     string
-	cwd       string
-	policy    domain.PermissionPolicy
-	ctx       context.Context
+	acpSessionID string
+	sessionID    string
+	runID        string
+	cwd          string
+	policy       domain.PermissionPolicy
+	ctx          context.Context
 
 	checklistMu              sync.Mutex
 	suppressedChecklistCalls map[string]struct{}
 	lastChecklistItems       []domain.ChecklistItem
 	hasLastChecklist         bool
+
+	bufMu          sync.Mutex
+	pendingText    strings.Builder
+	pendingThought strings.Builder
+	flushMu        sync.Mutex
+	stopOnce       sync.Once
+	stopFlush      chan struct{}
+	flusherDone    chan struct{}
 }
 
 // Client implements github.com/coder/acp-go-sdk.Client with cwd confinement,
-// Permission Policy enforcement, and RunEvent persistence/streaming.
+// Permission Policy enforcement, multiplexed per-session routing, and batched RunEvent persistence.
 type Client struct {
 	store *store.Store
 	bus   *events.Bus
 	gate  *PermissionGate
 	terms *TerminalManager
 
-	mu   sync.RWMutex
-	turn *activeTurn
+	mu    sync.RWMutex
+	turns map[string]*activeTurn
 }
 
 func NewClient(st *store.Store, bus *events.Bus, gate *PermissionGate) *Client {
@@ -47,43 +60,148 @@ func NewClient(st *store.Store, bus *events.Bus, gate *PermissionGate) *Client {
 		bus:   bus,
 		gate:  gate,
 		terms: NewTerminalManager(),
+		turns: make(map[string]*activeTurn),
 	}
 }
 
 func (c *Client) SetActiveTurn(ctx context.Context, sessionID, runID, cwd string, policy domain.PermissionPolicy) {
-	c.mu.Lock()
-	c.turn = &activeTurn{
+	c.SetActiveSessionTurn(ctx, "", sessionID, runID, cwd, policy)
+}
+
+func (c *Client) SetActiveSessionTurn(ctx context.Context, acpSessionID, sessionID, runID, cwd string, policy domain.PermissionPolicy) {
+	t := &activeTurn{
+		acpSessionID:             acpSessionID,
 		sessionID:                sessionID,
 		runID:                    runID,
 		cwd:                      cwd,
 		policy:                   policy,
 		ctx:                      ctx,
 		suppressedChecklistCalls: make(map[string]struct{}),
+		stopFlush:                make(chan struct{}),
+		flusherDone:              make(chan struct{}),
 	}
+
+	c.mu.Lock()
+	prev := c.turns[acpSessionID]
+	c.turns[acpSessionID] = t
 	c.mu.Unlock()
+
+	if prev != nil {
+		c.stopAndFlushTurn(prev)
+	}
+
+	go c.runTurnFlusher(t)
 }
 
 func (c *Client) ClearActiveTurn() {
+	c.ClearActiveSessionTurn("")
+}
+
+func (c *Client) ClearActiveSessionTurn(acpSessionID string) {
 	c.mu.Lock()
-	c.turn = nil
+	t := c.turns[acpSessionID]
+	delete(c.turns, acpSessionID)
 	c.mu.Unlock()
+
+	if t != nil {
+		c.stopAndFlushTurn(t)
+	}
 }
 
 func (c *Client) Close() {
+	c.mu.Lock()
+	remaining := make([]*activeTurn, 0, len(c.turns))
+	for id, t := range c.turns {
+		remaining = append(remaining, t)
+		delete(c.turns, id)
+	}
+	c.mu.Unlock()
+
+	for _, t := range remaining {
+		c.stopAndFlushTurn(t)
+	}
 	c.terms.CloseAll()
 }
 
-func (c *Client) currentTurn() (*activeTurn, error) {
-	c.mu.RLock()
-	t := c.turn
-	c.mu.RUnlock()
-	if t == nil {
-		return nil, fmt.Errorf("no active run bound to ACP client")
+func (c *Client) runTurnFlusher(t *activeTurn) {
+	defer close(t.flusherDone)
+	ticker := time.NewTicker(textFlushInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ticker.C:
+			c.flushTurn(t)
+		case <-t.stopFlush:
+			c.flushTurn(t)
+			return
+		}
 	}
-	return t, nil
+}
+
+func (c *Client) stopAndFlushTurn(t *activeTurn) {
+	t.stopOnce.Do(func() {
+		close(t.stopFlush)
+	})
+	<-t.flusherDone
+}
+
+func (c *Client) flushTurn(t *activeTurn) {
+	t.flushMu.Lock()
+	defer t.flushMu.Unlock()
+
+	t.bufMu.Lock()
+	thought := t.pendingThought.String()
+	t.pendingThought.Reset()
+	text := t.pendingText.String()
+	t.pendingText.Reset()
+	t.bufMu.Unlock()
+
+	if thought == "" && text == "" {
+		return
+	}
+
+	bg := context.Background()
+	if thought != "" {
+		raw, _ := json.Marshal(map[string]any{"text": thought})
+		if ev, err := c.store.AppendRunEvent(bg, domain.RunEvent{
+			RunID:       t.runID,
+			SessionID:   t.sessionID,
+			Kind:        domain.EventThoughtChunk,
+			PayloadJSON: string(raw),
+			CreatedAt:   domain.NowUTC(),
+		}); err == nil {
+			c.bus.PublishRunEvent(ev)
+		}
+	}
+	if text != "" {
+		if ev, err := c.store.AppendRunTextChunk(bg, t.runID, t.sessionID, text); err == nil {
+			c.bus.PublishRunEvent(ev)
+		}
+	}
+}
+
+func (c *Client) currentTurn(acpSessionID acpsdk.SessionId) (*activeTurn, error) {
+	key := string(acpSessionID)
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if t, ok := c.turns[key]; ok {
+		return t, nil
+	}
+	if key == "" && len(c.turns) == 1 {
+		for _, t := range c.turns {
+			return t, nil
+		}
+	}
+	if t, ok := c.turns[""]; ok && len(c.turns) == 1 {
+		return t, nil
+	}
+	return nil, fmt.Errorf("no active run bound to ACP session %q", key)
 }
 
 func (c *Client) emitEvent(ctx context.Context, t *activeTurn, kind domain.RunEventKind, payload any) {
+	// Flush buffered text/thought chunks before emitting a non-text event so ordering is preserved.
+	c.flushTurn(t)
 	raw, _ := json.Marshal(payload)
 	ev, err := c.store.AppendRunEvent(ctx, domain.RunEvent{
 		RunID:       t.runID,
@@ -205,7 +323,7 @@ func (c *Client) waitForUserPermission(
 // --- acpsdk.Client implementation ---
 
 func (c *Client) ReadTextFile(ctx context.Context, params acpsdk.ReadTextFileRequest) (acpsdk.ReadTextFileResponse, error) {
-	t, err := c.currentTurn()
+	t, err := c.currentTurn(params.SessionId)
 	if err != nil {
 		return acpsdk.ReadTextFileResponse{}, err
 	}
@@ -222,7 +340,7 @@ func (c *Client) ReadTextFile(ctx context.Context, params acpsdk.ReadTextFileReq
 }
 
 func (c *Client) WriteTextFile(ctx context.Context, params acpsdk.WriteTextFileRequest) (acpsdk.WriteTextFileResponse, error) {
-	t, err := c.currentTurn()
+	t, err := c.currentTurn(params.SessionId)
 	if err != nil {
 		return acpsdk.WriteTextFileResponse{}, err
 	}
@@ -244,7 +362,7 @@ func (c *Client) WriteTextFile(ctx context.Context, params acpsdk.WriteTextFileR
 }
 
 func (c *Client) RequestPermission(ctx context.Context, params acpsdk.RequestPermissionRequest) (acpsdk.RequestPermissionResponse, error) {
-	t, err := c.currentTurn()
+	t, err := c.currentTurn(params.SessionId)
 	if err != nil {
 		return acpsdk.RequestPermissionResponse{Outcome: acpsdk.NewRequestPermissionOutcomeCancelled()}, nil
 	}
@@ -367,7 +485,7 @@ func (c *Client) applyChecklistUpdate(ctx context.Context, t *activeTurn, items 
 }
 
 func (c *Client) SessionUpdate(ctx context.Context, params acpsdk.SessionNotification) error {
-	t, err := c.currentTurn()
+	t, err := c.currentTurn(params.SessionId)
 	if err != nil {
 		// Ignore replay updates when no active Run is bound (e.g. during cold session/load).
 		return nil
@@ -378,12 +496,15 @@ func (c *Client) SessionUpdate(ctx context.Context, params acpsdk.SessionNotific
 	case u.AgentMessageChunk != nil:
 		if u.AgentMessageChunk.Content.Text != nil {
 			text := u.AgentMessageChunk.Content.Text.Text
-			_ = c.store.AppendRunOutput(ctx, t.runID, text)
-			c.emitEvent(ctx, t, domain.EventTextChunk, map[string]any{"text": text})
+			t.bufMu.Lock()
+			t.pendingText.WriteString(text)
+			t.bufMu.Unlock()
 		}
 	case u.AgentThoughtChunk != nil:
 		if u.AgentThoughtChunk.Content.Text != nil {
-			c.emitEvent(ctx, t, domain.EventThoughtChunk, map[string]any{"text": u.AgentThoughtChunk.Content.Text.Text})
+			t.bufMu.Lock()
+			t.pendingThought.WriteString(u.AgentThoughtChunk.Content.Text.Text)
+			t.bufMu.Unlock()
 		}
 	case u.ToolCall != nil:
 		name := ""
@@ -448,7 +569,7 @@ func (c *Client) SessionUpdate(ctx context.Context, params acpsdk.SessionNotific
 }
 
 func (c *Client) CreateTerminal(ctx context.Context, params acpsdk.CreateTerminalRequest) (acpsdk.CreateTerminalResponse, error) {
-	t, err := c.currentTurn()
+	t, err := c.currentTurn(params.SessionId)
 	if err != nil {
 		return acpsdk.CreateTerminalResponse{}, err
 	}

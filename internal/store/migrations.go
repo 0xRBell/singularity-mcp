@@ -57,6 +57,12 @@ CREATE TABLE IF NOT EXISTS permission_requests (
 	resolved_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS provider_catalogs (
+	provider_id TEXT PRIMARY KEY,
+	catalog_json TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_runs_session_started ON runs(session_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_run_events_run_id ON run_events(run_id, id ASC);
 CREATE INDEX IF NOT EXISTS idx_permission_requests_status_created ON permission_requests(status, created_at ASC);

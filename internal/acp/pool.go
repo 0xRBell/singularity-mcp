@@ -15,28 +15,78 @@ import (
 	"github.com/0xRBell/singularity-mcp/internal/domain"
 )
 
+// SessionConfigState tracks the latest ACP configOptions and applied model/effort for one ACP session.
+type SessionConfigState struct {
+	ConfigOpts    []acpsdk.SessionConfigOption
+	AppliedModel  string
+	AppliedEffort string
+}
+
 type ProcessHandle struct {
-	SessionID    string
 	ProviderID   string
 	Conn         *acpsdk.ClientSideConnection
 	Client       *Client
 	AgentCaps    acpsdk.AgentCapabilities
 	InitResponse acpsdk.InitializeResponse
-	ConfigOpts   []acpsdk.SessionConfigOption
 
-	closeFn   func()
-	closeOnce sync.Once
-	stderr    *syncBuffer
-	mu       sync.Mutex
-	inUse    bool
-	lastUsed time.Time
+	closeFn       func()
+	closeOnce     sync.Once
+	stderr        *syncBuffer
+	mu            sync.Mutex
+	inUseCount    int
+	lastUsed      time.Time
+	sessionConfig map[string]*SessionConfigState
 }
 
-func (h *ProcessHandle) MarkInUse(inUse bool) {
+func (h *ProcessHandle) AcquireTurn() {
 	h.mu.Lock()
-	h.inUse = inUse
+	h.inUseCount++
 	h.lastUsed = time.Now()
 	h.mu.Unlock()
+}
+
+func (h *ProcessHandle) ReleaseTurn() {
+	h.mu.Lock()
+	if h.inUseCount > 0 {
+		h.inUseCount--
+	}
+	h.lastUsed = time.Now()
+	h.mu.Unlock()
+}
+
+func (h *ProcessHandle) GetSessionConfig(acpSessionID string) SessionConfigState {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessionConfig == nil {
+		return SessionConfigState{}
+	}
+	st, ok := h.sessionConfig[acpSessionID]
+	if !ok {
+		return SessionConfigState{}
+	}
+	return *st
+}
+
+func (h *ProcessHandle) SetSessionConfig(acpSessionID string, opts []acpsdk.SessionConfigOption, appliedModel, appliedEffort string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessionConfig == nil {
+		h.sessionConfig = make(map[string]*SessionConfigState)
+	}
+	st, ok := h.sessionConfig[acpSessionID]
+	if !ok {
+		st = &SessionConfigState{}
+		h.sessionConfig[acpSessionID] = st
+	}
+	if opts != nil {
+		st.ConfigOpts = opts
+	}
+	if appliedModel != "" {
+		st.AppliedModel = appliedModel
+	}
+	if appliedEffort != "" {
+		st.AppliedEffort = appliedEffort
+	}
 }
 
 func (h *ProcessHandle) IsDead() bool {
@@ -172,15 +222,24 @@ func NewHandleFromPipes(ctx context.Context, providerID string, client *Client, 
 	}, nil
 }
 
-// Pool caches warm ACP subprocesses keyed by Session ID and evicts them after idleTTL.
+type spawnCall struct {
+	done   chan struct{}
+	handle *ProcessHandle
+	err    error
+}
+
+// Pool caches shared warm ACP subprocesses keyed by Provider ID (multiplexing
+// multiple Sessions over each process) and evicts idle processes after idleTTL.
 type Pool struct {
 	spawner Spawner
 	idleTTL time.Duration
 
-	mu      sync.Mutex
-	handles map[string]*ProcessHandle
-	stopCh  chan struct{}
-	wg      sync.WaitGroup
+	mu           sync.Mutex
+	byProvider   map[string]*ProcessHandle
+	sessToHandle map[string]*ProcessHandle
+	spawning     map[string]*spawnCall
+	stopCh       chan struct{}
+	wg           sync.WaitGroup
 }
 
 func NewPool(spawner Spawner, idleTTL time.Duration) *Pool {
@@ -191,47 +250,133 @@ func NewPool(spawner Spawner, idleTTL time.Duration) *Pool {
 		idleTTL = 900 * time.Second
 	}
 	p := &Pool{
-		spawner: spawner,
-		idleTTL: idleTTL,
-		handles: make(map[string]*ProcessHandle),
-		stopCh:  make(chan struct{}),
+		spawner:      spawner,
+		idleTTL:      idleTTL,
+		byProvider:   make(map[string]*ProcessHandle),
+		sessToHandle: make(map[string]*ProcessHandle),
+		spawning:     make(map[string]*spawnCall),
+		stopCh:       make(chan struct{}),
 	}
 	p.wg.Add(1)
 	go p.reapLoop()
 	return p
 }
 
+// Get returns the warm handle for sessionID if that session is attached to a live shared process.
 func (p *Pool) Get(sessionID string) (*ProcessHandle, bool) {
 	p.mu.Lock()
-	defer p.mu.Unlock()
-	h, ok := p.handles[sessionID]
+	h, ok := p.sessToHandle[sessionID]
 	if !ok {
+		p.mu.Unlock()
 		return nil, false
 	}
 	if h.IsDead() {
-		delete(p.handles, sessionID)
+		p.detachHandleLocked(h)
+		p.mu.Unlock()
 		go h.Close()
 		return nil, false
 	}
+	p.mu.Unlock()
 	return h, true
 }
 
-func (p *Pool) Put(sessionID string, h *ProcessHandle) {
-	h.SessionID = sessionID
-	p.mu.Lock()
-	old, exists := p.handles[sessionID]
-	p.handles[sessionID] = h
-	p.mu.Unlock()
-	if exists && old != h {
-		go old.Close()
+// GetOrSpawnProvider returns the live shared ProcessHandle for provider.ID, spawning one if needed.
+// Concurrent callers for the same provider share a single spawn.
+func (p *Pool) GetOrSpawnProvider(ctx context.Context, provider domain.ProviderConfig, makeClient func() *Client) (*ProcessHandle, error) {
+	for {
+		p.mu.Lock()
+		if h, ok := p.byProvider[provider.ID]; ok {
+			if !h.IsDead() {
+				h.mu.Lock()
+				h.lastUsed = time.Now()
+				h.mu.Unlock()
+				p.mu.Unlock()
+				return h, nil
+			}
+			p.detachHandleLocked(h)
+			go h.Close()
+		}
+
+		if call, inFlight := p.spawning[provider.ID]; inFlight {
+			p.mu.Unlock()
+			select {
+			case <-call.done:
+				if call.err != nil {
+					return nil, call.err
+				}
+				if call.handle != nil && !call.handle.IsDead() {
+					return call.handle, nil
+				}
+				// Handle died immediately; loop and retry.
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+
+		call := &spawnCall{done: make(chan struct{})}
+		p.spawning[provider.ID] = call
+		p.mu.Unlock()
+
+		client := makeClient()
+		spawnCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		h, err := p.spawner.Spawn(spawnCtx, provider, "", client)
+		cancel()
+		if err != nil {
+			client.Close()
+		}
+
+		p.mu.Lock()
+		delete(p.spawning, provider.ID)
+		if err == nil {
+			if old, exists := p.byProvider[provider.ID]; exists && old != h {
+				p.detachHandleLocked(old)
+				go old.Close()
+			}
+			p.byProvider[provider.ID] = h
+		}
+		call.handle = h
+		call.err = err
+		close(call.done)
+		p.mu.Unlock()
+
+		if err != nil {
+			return nil, err
+		}
+		return h, nil
 	}
 }
 
-func (p *Pool) Evict(sessionID string) {
+// AttachSession records that sessionID is currently loaded on handle h.
+func (p *Pool) AttachSession(sessionID string, h *ProcessHandle) {
 	p.mu.Lock()
-	h, ok := p.handles[sessionID]
+	p.sessToHandle[sessionID] = h
+	p.mu.Unlock()
+}
+
+// Put registers handle h for its provider and attaches sessionID to it.
+func (p *Pool) Put(sessionID string, h *ProcessHandle) {
+	p.mu.Lock()
+	if h.ProviderID != "" {
+		if old, exists := p.byProvider[h.ProviderID]; exists && old != h {
+			p.detachHandleLocked(old)
+			go old.Close()
+		}
+		p.byProvider[h.ProviderID] = h
+	}
+	p.sessToHandle[sessionID] = h
+	p.mu.Unlock()
+}
+
+// Evict evicts either a provider handle (if key is a providerID) or the handle hosting sessionID.
+func (p *Pool) Evict(key string) {
+	p.mu.Lock()
+	h, ok := p.byProvider[key]
+	if !ok {
+		h, ok = p.sessToHandle[key]
+	}
 	if ok {
-		delete(p.handles, sessionID)
+		p.detachHandleLocked(h)
 	}
 	p.mu.Unlock()
 	if ok {
@@ -239,8 +384,62 @@ func (p *Pool) Evict(sessionID string) {
 	}
 }
 
+// EvictHandle evicts target only if it is still the registered handle for its provider.
+func (p *Pool) EvictHandle(target *ProcessHandle) {
+	if target == nil {
+		return
+	}
+	p.mu.Lock()
+	cur := p.byProvider[target.ProviderID]
+	matched := cur == target
+	if matched {
+		p.detachHandleLocked(target)
+	}
+	p.mu.Unlock()
+	if matched {
+		target.Close()
+	}
+}
+
+func (p *Pool) detachHandleLocked(target *ProcessHandle) {
+	if target.ProviderID != "" && p.byProvider[target.ProviderID] == target {
+		delete(p.byProvider, target.ProviderID)
+	}
+	for sid, h := range p.sessToHandle {
+		if h == target {
+			delete(p.sessToHandle, sid)
+		}
+	}
+}
+
 func (p *Pool) Spawn(ctx context.Context, provider domain.ProviderConfig, cwd string, client *Client) (*ProcessHandle, error) {
 	return p.spawner.Spawn(ctx, provider, cwd, client)
+}
+
+// WarmProvider ensures a shared process is running for provider and optionally probes its catalog
+// on that same warm process (without spawning a throwaway process).
+func (p *Pool) WarmProvider(ctx context.Context, provider domain.ProviderConfig, makeClient func() *Client, probeCatalog bool) (domain.ProviderCatalog, error) {
+	h, err := p.GetOrSpawnProvider(ctx, provider, makeClient)
+	if err != nil {
+		return domain.ProviderCatalog{}, err
+	}
+	if !probeCatalog {
+		return domain.ProviderCatalog{}, nil
+	}
+	h.AcquireTurn()
+	defer h.ReleaseTurn()
+	sessResp, err := h.Conn.NewSession(ctx, acpsdk.NewSessionRequest{
+		Cwd:        os.TempDir(),
+		McpServers: []acpsdk.McpServer{},
+	})
+	if err != nil {
+		return domain.ProviderCatalog{}, err
+	}
+	cat := ExtractCatalog(sessResp.ConfigOptions)
+	if h.AgentCaps.SessionCapabilities.Close != nil {
+		_, _ = h.Conn.CloseSession(ctx, acpsdk.CloseSessionRequest{SessionId: sessResp.SessionId})
+	}
+	return cat, nil
 }
 
 func (p *Pool) TestProvider(ctx context.Context, provider domain.ProviderConfig, client *Client) (acpsdk.InitializeResponse, domain.ProviderCatalog, error) {
@@ -268,11 +467,12 @@ func (p *Pool) Close() {
 	p.wg.Wait()
 
 	p.mu.Lock()
-	all := make([]*ProcessHandle, 0, len(p.handles))
-	for _, h := range p.handles {
+	all := make([]*ProcessHandle, 0, len(p.byProvider))
+	for _, h := range p.byProvider {
 		all = append(all, h)
 	}
-	p.handles = make(map[string]*ProcessHandle)
+	p.byProvider = make(map[string]*ProcessHandle)
+	p.sessToHandle = make(map[string]*ProcessHandle)
 	p.mu.Unlock()
 
 	for _, h := range all {
@@ -305,12 +505,12 @@ func (p *Pool) reapLoop() {
 func (p *Pool) evictExpired(now time.Time) {
 	var expired []*ProcessHandle
 	p.mu.Lock()
-	for id, h := range p.handles {
+	for _, h := range p.byProvider {
 		h.mu.Lock()
-		idle := !h.inUse && (h.IsDead() || now.Sub(h.lastUsed) >= p.idleTTL)
+		idle := h.inUseCount == 0 && (h.IsDead() || now.Sub(h.lastUsed) >= p.idleTTL)
 		h.mu.Unlock()
 		if idle {
-			delete(p.handles, id)
+			p.detachHandleLocked(h)
 			expired = append(expired, h)
 		}
 	}

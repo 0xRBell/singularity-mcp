@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,9 +21,11 @@ import (
 
 type fakeAgent struct {
 	conn           *acpsdk.AgentSideConnection
-	supportsResume bool
-	supportsLoad   bool
-	onPrompt       func(ctx context.Context, conn *acpsdk.AgentSideConnection, req acpsdk.PromptRequest) (acpsdk.PromptResponse, error)
+	supportsResume    bool
+	supportsLoad      bool
+	configOpts        []acpsdk.SessionConfigOption
+	onSetConfigOption func(context.Context, acpsdk.SetSessionConfigOptionRequest) (acpsdk.SetSessionConfigOptionResponse, error)
+	onPrompt          func(ctx context.Context, conn *acpsdk.AgentSideConnection, req acpsdk.PromptRequest) (acpsdk.PromptResponse, error)
 	resumeCalls    atomic.Int32
 	loadCalls      atomic.Int32
 }
@@ -47,7 +50,10 @@ func (f *fakeAgent) Initialize(context.Context, acpsdk.InitializeRequest) (acpsd
 	}, nil
 }
 func (f *fakeAgent) NewSession(context.Context, acpsdk.NewSessionRequest) (acpsdk.NewSessionResponse, error) {
-	return acpsdk.NewSessionResponse{SessionId: acpsdk.SessionId("acp-sess-" + domain.NewID())}, nil
+	return acpsdk.NewSessionResponse{
+		SessionId:     acpsdk.SessionId("acp-sess-" + domain.NewID()),
+		ConfigOptions: f.configOpts,
+	}, nil
 }
 func (f *fakeAgent) ResumeSession(context.Context, acpsdk.ResumeSessionRequest) (acpsdk.ResumeSessionResponse, error) {
 	f.resumeCalls.Add(1)
@@ -66,7 +72,10 @@ func (f *fakeAgent) DeleteSession(context.Context, acpsdk.DeleteSessionRequest) 
 func (f *fakeAgent) ListSessions(context.Context, acpsdk.ListSessionsRequest) (acpsdk.ListSessionsResponse, error) {
 	return acpsdk.ListSessionsResponse{}, nil
 }
-func (f *fakeAgent) SetSessionConfigOption(context.Context, acpsdk.SetSessionConfigOptionRequest) (acpsdk.SetSessionConfigOptionResponse, error) {
+func (f *fakeAgent) SetSessionConfigOption(ctx context.Context, req acpsdk.SetSessionConfigOptionRequest) (acpsdk.SetSessionConfigOptionResponse, error) {
+	if f.onSetConfigOption != nil {
+		return f.onSetConfigOption(ctx, req)
+	}
 	return acpsdk.SetSessionConfigOptionResponse{}, nil
 }
 func (f *fakeAgent) SetSessionMode(context.Context, acpsdk.SetSessionModeRequest) (acpsdk.SetSessionModeResponse, error) {
@@ -353,7 +362,8 @@ func TestRunnerAskUIApproveAndCrashHandling(t *testing.T) {
 		t.Fatalf("expected approved-and-done, got %+v err=%v", got1, err)
 	}
 
-	// Now test unexpected subprocess crash mid-run.
+	// Now test unexpected subprocess crash mid-run (evict the warm agy handle first so the new crashing agent is spawned).
+	r.pool.Evict("agy")
 	crashStarted := make(chan struct{})
 	sp.makeAgent = func() *fakeAgent {
 		return &fakeAgent{
@@ -381,5 +391,334 @@ func TestRunnerAskUIApproveAndCrashHandling(t *testing.T) {
 	}
 	if _, warm := r.pool.Get(sessCrash.ID); warm {
 		t.Fatal("expected dead handle evicted from warm pool")
+	}
+}
+
+func TestRunnerModelOverrideErrors(t *testing.T) {
+	ctx := context.Background()
+	modelCat := acpsdk.SessionConfigOptionCategoryModel
+	ungroupedModels := acpsdk.SessionConfigSelectOptionsUngrouped{
+		{Value: "grok-4.7", Name: "Grok 4.7"},
+	}
+	modelOpts := []acpsdk.SessionConfigOption{
+		{
+			Select: &acpsdk.SessionConfigOptionSelect{
+				Id:           "model",
+				Name:         "Model",
+				Category:     &modelCat,
+				CurrentValue: "grok-4.7",
+				Options:      acpsdk.SessionConfigSelectOptions{Ungrouped: &ungroupedModels},
+			},
+		},
+	}
+
+	t.Run("unavailable model in catalog", func(t *testing.T) {
+		var promptCalled atomic.Bool
+		sp := &fakeSpawner{
+			makeAgent: func() *fakeAgent {
+				return &fakeAgent{
+					configOpts: modelOpts,
+					onPrompt: func(context.Context, *acpsdk.AgentSideConnection, acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+						promptCalled.Store(true)
+						return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+					},
+				}
+			},
+		}
+		r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+		_, run, err := r.CreateSession(ctx, CreateSessionParams{
+			ProviderID: "grok",
+			Prompt:     "test",
+			Cwd:        cwd,
+			Model:      "composer 2.5",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.WaitForRun(ctx, run.ID, 3*time.Second, nil)
+		if err != nil || got.Status != domain.RunFailed {
+			t.Fatalf("expected failed run, got %+v err=%v", got, err)
+		}
+		if promptCalled.Load() {
+			t.Fatal("expected prompt not to run after invalid model override")
+		}
+		if got.Error == "" || !containsAll(got.Error, "composer 2.5", "grok-4.7") {
+			t.Fatalf("expected error mentioning requested and available models, got %q", got.Error)
+		}
+	})
+
+	t.Run("rpc error from set_config_option", func(t *testing.T) {
+		sp := &fakeSpawner{
+			makeAgent: func() *fakeAgent {
+				return &fakeAgent{
+					onSetConfigOption: func(context.Context, acpsdk.SetSessionConfigOptionRequest) (acpsdk.SetSessionConfigOptionResponse, error) {
+						return acpsdk.SetSessionConfigOptionResponse{}, errors.New("unknown model: composer 2.5")
+					},
+				}
+			},
+		}
+		r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+		_, run, err := r.CreateSession(ctx, CreateSessionParams{
+			ProviderID: "grok",
+			Prompt:     "test",
+			Cwd:        cwd,
+			Model:      "composer 2.5",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.WaitForRun(ctx, run.ID, 3*time.Second, nil)
+		if err != nil || got.Status != domain.RunFailed {
+			t.Fatalf("expected failed run, got %+v err=%v", got, err)
+		}
+		if !containsAll(got.Error, "failed to set model", "unknown model: composer 2.5") {
+			t.Fatalf("unexpected error: %q", got.Error)
+		}
+	})
+
+	t.Run("provider ignores requested model", func(t *testing.T) {
+		sp := &fakeSpawner{
+			makeAgent: func() *fakeAgent {
+				return &fakeAgent{
+					onSetConfigOption: func(context.Context, acpsdk.SetSessionConfigOptionRequest) (acpsdk.SetSessionConfigOptionResponse, error) {
+						return acpsdk.SetSessionConfigOptionResponse{ConfigOptions: modelOpts}, nil
+					},
+				}
+			},
+		}
+		r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+		_, run, err := r.CreateSession(ctx, CreateSessionParams{
+			ProviderID: "grok",
+			Prompt:     "test",
+			Cwd:        cwd,
+			Model:      "composer 2.5",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := r.WaitForRun(ctx, run.ID, 3*time.Second, nil)
+		if err != nil || got.Status != domain.RunFailed {
+			t.Fatalf("expected failed run, got %+v err=%v", got, err)
+		}
+		if !containsAll(got.Error, "ignored model", "composer 2.5", "grok-4.7") {
+			t.Fatalf("unexpected error: %q", got.Error)
+		}
+	})
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		if !strings.Contains(s, sub) {
+			return false
+		}
+	}
+	return true
+}
+
+func TestRunnerMultiplexesSessionsOnSingleProviderProcess(t *testing.T) {
+	ctx := context.Background()
+	sp := &fakeSpawner{
+		makeAgent: func() *fakeAgent {
+			return &fakeAgent{
+				onPrompt: func(pctx context.Context, conn *acpsdk.AgentSideConnection, req acpsdk.PromptRequest) (acpsdk.PromptResponse, error) {
+					// Stream multiple rapid chunks to exercise both multiplexing and batching.
+					text := req.Prompt[0].Text.Text
+					for _, word := range strings.Split(text, " ") {
+						_ = conn.SessionUpdate(pctx, acpsdk.SessionNotification{
+							SessionId: req.SessionId,
+							Update:    acpsdk.UpdateAgentMessageText(word + " "),
+						})
+					}
+					return acpsdk.PromptResponse{StopReason: acpsdk.StopReasonEndTurn}, nil
+				},
+			}
+		},
+	}
+
+	r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+
+	// Launch two concurrent sessions on the same provider.
+	_, runA, err := r.CreateSession(ctx, CreateSessionParams{
+		ProviderID: "grok",
+		Prompt:     "alpha one two three",
+		Cwd:        cwd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, runB, err := r.CreateSession(ctx, CreateSessionParams{
+		ProviderID: "grok",
+		Prompt:     "beta four five six",
+		Cwd:        cwd,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	gotA, err := r.WaitForRun(ctx, runA.ID, 3*time.Second, nil)
+	if err != nil || gotA.Status != domain.RunCompleted || gotA.OutputText != "alpha one two three " {
+		t.Fatalf("unexpected runA: %+v err=%v", gotA, err)
+	}
+	gotB, err := r.WaitForRun(ctx, runB.ID, 3*time.Second, nil)
+	if err != nil || gotB.Status != domain.RunCompleted || gotB.OutputText != "beta four five six " {
+		t.Fatalf("unexpected runB: %+v err=%v", gotB, err)
+	}
+	if sp.spawnCount.Load() != 1 {
+		t.Fatalf("expected 1 shared provider process for both sessions, got %d spawns", sp.spawnCount.Load())
+	}
+}
+
+func TestRunnerSkipsRedundantSetConfigOptionOnWarmResume(t *testing.T) {
+	ctx := context.Background()
+	modelCat := acpsdk.SessionConfigOptionCategoryModel
+	ungroupedModels := acpsdk.SessionConfigSelectOptionsUngrouped{
+		{Value: "grok-4.7", Name: "Grok 4.7"},
+		{Value: "composer-2.5", Name: "Composer 2.5"},
+	}
+	makeOpts := func(cur string) []acpsdk.SessionConfigOption {
+		return []acpsdk.SessionConfigOption{
+			{
+				Select: &acpsdk.SessionConfigOptionSelect{
+					Id:           "model",
+					Name:         "Model",
+					Category:     &modelCat,
+					CurrentValue: acpsdk.SessionConfigValueId(cur),
+					Options:      acpsdk.SessionConfigSelectOptions{Ungrouped: &ungroupedModels},
+				},
+			},
+		}
+	}
+
+	var setCalls atomic.Int32
+	sp := &fakeSpawner{
+		makeAgent: func() *fakeAgent {
+			return &fakeAgent{
+				configOpts: makeOpts("grok-4.7"),
+				onSetConfigOption: func(_ context.Context, req acpsdk.SetSessionConfigOptionRequest) (acpsdk.SetSessionConfigOptionResponse, error) {
+					setCalls.Add(1)
+					val := string(req.ValueId.Value)
+					return acpsdk.SetSessionConfigOptionResponse{ConfigOptions: makeOpts(val)}, nil
+				},
+			}
+		},
+	}
+
+	r, cwd := newTestRunner(t, sp, 5*time.Second, 2*time.Second)
+
+	// Initial session requests composer-2.5 -> 1 SetSessionConfigOption call.
+	sess, run1, err := r.CreateSession(ctx, CreateSessionParams{
+		ProviderID: "grok",
+		Prompt:     "turn 1",
+		Cwd:        cwd,
+		Model:      "composer-2.5",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got1, err := r.WaitForRun(ctx, run1.ID, 3*time.Second, nil)
+	if err != nil || got1.Status != domain.RunCompleted {
+		t.Fatalf("run1 failed: %+v err=%v", got1, err)
+	}
+	if setCalls.Load() != 1 {
+		t.Fatalf("expected 1 SetSessionConfigOption call on initial override, got %d", setCalls.Load())
+	}
+
+	// Warm resume without changing model -> 0 additional calls.
+	_, run2, err := r.ResumeSession(ctx, ResumeSessionParams{
+		SessionID: sess.ID,
+		Prompt:    "turn 2",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got2, err := r.WaitForRun(ctx, run2.ID, 3*time.Second, nil)
+	if err != nil || got2.Status != domain.RunCompleted {
+		t.Fatalf("run2 failed: %+v err=%v", got2, err)
+	}
+	if setCalls.Load() != 1 {
+		t.Fatalf("expected no redundant SetSessionConfigOption on warm resume, got %d total calls", setCalls.Load())
+	}
+
+	// Warm resume switching model -> 1 additional call (2 total).
+	_, run3, err := r.ResumeSession(ctx, ResumeSessionParams{
+		SessionID: sess.ID,
+		Prompt:    "turn 3",
+		Model:     "grok-4.7",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got3, err := r.WaitForRun(ctx, run3.ID, 3*time.Second, nil)
+	if err != nil || got3.Status != domain.RunCompleted {
+		t.Fatalf("run3 failed: %+v err=%v", got3, err)
+	}
+	if setCalls.Load() != 2 {
+		t.Fatalf("expected 2 total SetSessionConfigOption calls after model switch, got %d", setCalls.Load())
+	}
+}
+
+func TestRunnerPersistsCatalogAcrossRestarts(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	cfgPath := t.TempDir() + "/config.yaml"
+	cfgMgr, err := config.Load(cfgPath, func(bin string) (string, error) {
+		return "/usr/bin/" + bin, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	modelCat := acpsdk.SessionConfigOptionCategoryModel
+	ungroupedModels := acpsdk.SessionConfigSelectOptionsUngrouped{
+		{Value: "grok-4.7", Name: "Grok 4.7"},
+		{Value: "composer-2.5", Name: "Composer 2.5"},
+	}
+	sp := &fakeSpawner{
+		makeAgent: func() *fakeAgent {
+			return &fakeAgent{
+				configOpts: []acpsdk.SessionConfigOption{
+					{
+						Select: &acpsdk.SessionConfigOptionSelect{
+							Id:           "model",
+							Name:         "Model",
+							Category:     &modelCat,
+							CurrentValue: "grok-4.7",
+							Options:      acpsdk.SessionConfigSelectOptions{Ungrouped: &ungroupedModels},
+						},
+					},
+				},
+			}
+		},
+	}
+
+	bus := events.NewBus()
+	pool1 := acp.NewPool(sp, 5*time.Second)
+	gate := acp.NewPermissionGate(2 * time.Second)
+	r1 := New(cfgMgr, st, bus, pool1, gate)
+
+	_, run1, err := r1.CreateSession(ctx, CreateSessionParams{
+		ProviderID: "grok",
+		Prompt:     "hello",
+		Cwd:        t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = r1.WaitForRun(ctx, run1.ID, 3*time.Second, nil)
+	r1.Shutdown()
+
+	// Create a fresh Runner against the same SQLite store (simulating daemon restart).
+	pool2 := acp.NewPool(sp, 5*time.Second)
+	r2 := New(cfgMgr, st, bus, pool2, gate)
+	defer r2.Shutdown()
+
+	cat := r2.CachedCatalog("grok")
+	if cat == nil || len(cat.Models) != 2 || cat.DefaultModel != "grok-4.7" {
+		t.Fatalf("expected persisted grok catalog on fresh runner, got %+v", cat)
 	}
 }

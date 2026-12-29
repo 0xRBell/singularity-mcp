@@ -97,6 +97,7 @@ func runServe(args []string) error {
 	gate := acp.NewPermissionGate(time.Duration(cfg.Runtime.PermissionTimeoutSeconds) * time.Second)
 	r := runner.New(cfgMgr, st, bus, pool, gate)
 	defer r.Shutdown()
+	r.WarmEnabledProviders(ctx)
 
 	mcpSrv := mcpserver.New(r, version)
 	defer mcpSrv.Close()

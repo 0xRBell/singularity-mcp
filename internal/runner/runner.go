@@ -74,6 +74,14 @@ type Runner struct {
 }
 
 func New(cfg *config.Manager, st *store.Store, bus *events.Bus, pool *acp.Pool, gate *acp.PermissionGate) *Runner {
+	catalogs := make(map[string]domain.ProviderCatalog)
+	if st != nil {
+		if persisted, err := st.LoadProviderCatalogs(context.Background()); err == nil {
+			for k, v := range persisted {
+				catalogs[k] = v
+			}
+		}
+	}
 	return &Runner{
 		cfg:       cfg,
 		store:     st,
@@ -82,7 +90,7 @@ func New(cfg *config.Manager, st *store.Store, bus *events.Bus, pool *acp.Pool, 
 		gate:      gate,
 		bySession: make(map[string]*activeRunEntry),
 		byRun:     make(map[string]*activeRunEntry),
-		catalogs:  make(map[string]domain.ProviderCatalog),
+		catalogs:  catalogs,
 	}
 }
 
@@ -296,13 +304,13 @@ func (r *Runner) executeRun(
 		return
 	}
 	entry.setHandle(handle)
-	handle.MarkInUse(true)
+	handle.AcquireTurn()
 	defer func() {
-		handle.Client.ClearActiveTurn()
-		handle.MarkInUse(false)
+		handle.Client.ClearActiveSessionTurn(acpSessID)
+		handle.ReleaseTurn()
 	}()
 
-	handle.Client.SetActiveTurn(ctx, sess.ID, run.ID, sess.Cwd, sess.PermissionPolicy)
+	handle.Client.SetActiveSessionTurn(ctx, acpSessID, sess.ID, run.ID, sess.Cwd, sess.PermissionPolicy)
 
 	if isNewSession && sess.Mode != "" {
 		_, _ = handle.Conn.SetSessionMode(ctx, acpsdk.SetSessionModeRequest{
@@ -311,14 +319,41 @@ func (r *Runner) executeRun(
 		})
 	}
 	if sess.Model != "" || sess.Effort != "" {
-		cat := acp.ApplyModelAndEffort(ctx, handle.Conn, acpSessID, handle.ConfigOpts, sess.Model, sess.Effort)
-		r.cacheCatalog(prov.ID, cat)
+		cfgState := handle.GetSessionConfig(acpSessID)
+		modelToApply := ""
+		if sess.Model != "" && sess.Model != cfgState.AppliedModel {
+			modelToApply = sess.Model
+		}
+		effortToApply := ""
+		if sess.Effort != "" && sess.Effort != cfgState.AppliedEffort {
+			effortToApply = sess.Effort
+		}
+		if modelToApply != "" || effortToApply != "" {
+			cat, newOpts, err := acp.ApplyModelAndEffort(ctx, handle.Conn, acpSessID, cfgState.ConfigOpts, modelToApply, effortToApply)
+			r.cacheCatalog(prov.ID, cat)
+			if err != nil {
+				handle.Client.ClearActiveSessionTurn(acpSessID)
+				r.finishRun(sess.ID, run.ID, domain.RunFailed, "", err.Error(), "")
+				return
+			}
+			appliedModel := cfgState.AppliedModel
+			if modelToApply != "" {
+				appliedModel = modelToApply
+			}
+			appliedEffort := cfgState.AppliedEffort
+			if effortToApply != "" {
+				appliedEffort = effortToApply
+			}
+			handle.SetSessionConfig(acpSessID, newOpts, appliedModel, appliedEffort)
+		}
 	}
 
 	promptResp, err := handle.Conn.Prompt(ctx, acpsdk.PromptRequest{
 		SessionId: acpsdk.SessionId(acpSessID),
 		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock(run.Prompt)},
 	})
+	// Flush buffered text/thought chunks before finishRun reads final output_text from SQLite.
+	handle.Client.ClearActiveSessionTurn(acpSessID)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
 			r.finishRun(sess.ID, run.ID, domain.RunCancelled, "cancelled", "", "")
@@ -329,7 +364,7 @@ func (r *Runner) executeRun(
 			if tail := strings.TrimSpace(handle.StderrTail()); tail != "" {
 				errMsg = fmt.Sprintf("%s (stderr: %s)", errMsg, tail)
 			}
-			r.pool.Evict(sess.ID)
+			r.pool.EvictHandle(handle)
 		}
 		r.denyPendingPermissions(sess.ID, run.ID, domain.ReasonCancelled)
 		r.finishRun(sess.ID, run.ID, domain.RunFailed, "", errMsg, "")
@@ -356,12 +391,15 @@ func (r *Runner) acquireHandle(ctx context.Context, prov domain.ProviderConfig, 
 		if warm, ok := r.pool.Get(sess.ID); ok && sess.ACPSessionID != "" {
 			return warm, sess.ACPSessionID, nil
 		}
+		if sess.ACPSessionID == "" {
+			return nil, "", domain.WrapError(domain.ErrSessionNotResumable, "session has no acp_session_id", nil)
+		}
 	}
 
-	client := acp.NewClient(r.store, r.bus, r.gate)
-	handle, err := r.pool.Spawn(ctx, prov, sess.Cwd, client)
+	handle, err := r.pool.GetOrSpawnProvider(ctx, prov, func() *acp.Client {
+		return acp.NewClient(r.store, r.bus, r.gate)
+	})
 	if err != nil {
-		client.Close()
 		return nil, "", err
 	}
 
@@ -371,32 +409,32 @@ func (r *Runner) acquireHandle(ctx context.Context, prov domain.ProviderConfig, 
 			McpServers: []acpsdk.McpServer{},
 		})
 		if err != nil {
-			handle.Close()
+			if handle.IsDead() {
+				r.pool.EvictHandle(handle)
+			}
 			return nil, "", fmt.Errorf("acp session/new: %w", err)
 		}
 		acpID := string(resp.SessionId)
-		handle.ConfigOpts = resp.ConfigOptions
-		r.cacheCatalog(prov.ID, acp.ExtractCatalog(resp.ConfigOptions))
+		cat := acp.ExtractCatalog(resp.ConfigOptions)
+		handle.SetSessionConfig(acpID, resp.ConfigOptions, cat.DefaultModel, cat.DefaultEffort)
+		r.cacheCatalog(prov.ID, cat)
 		_ = r.store.UpdateSessionACPID(context.Background(), sess.ID, acpID)
-		r.pool.Put(sess.ID, handle)
+		r.pool.AttachSession(sess.ID, handle)
 		return handle, acpID, nil
 	}
 
 	// Cold resume: prefer session/resume, else session/load, else ErrSessionNotResumable.
-	if sess.ACPSessionID == "" {
-		handle.Close()
-		return nil, "", domain.WrapError(domain.ErrSessionNotResumable, "session has no acp_session_id", nil)
-	}
-
 	if handle.AgentCaps.SessionCapabilities.Resume != nil {
 		if _, err := handle.Conn.ResumeSession(ctx, acpsdk.ResumeSessionRequest{
 			SessionId: acpsdk.SessionId(sess.ACPSessionID),
 			Cwd:       sess.Cwd,
 		}); err != nil {
-			handle.Close()
+			if handle.IsDead() {
+				r.pool.EvictHandle(handle)
+			}
 			return nil, "", fmt.Errorf("acp session/resume: %w", err)
 		}
-		r.pool.Put(sess.ID, handle)
+		r.pool.AttachSession(sess.ID, handle)
 		return handle, sess.ACPSessionID, nil
 	}
 
@@ -406,14 +444,15 @@ func (r *Runner) acquireHandle(ctx context.Context, prov domain.ProviderConfig, 
 			Cwd:        sess.Cwd,
 			McpServers: []acpsdk.McpServer{},
 		}); err != nil {
-			handle.Close()
+			if handle.IsDead() {
+				r.pool.EvictHandle(handle)
+			}
 			return nil, "", fmt.Errorf("acp session/load: %w", err)
 		}
-		r.pool.Put(sess.ID, handle)
+		r.pool.AttachSession(sess.ID, handle)
 		return handle, sess.ACPSessionID, nil
 	}
 
-	handle.Close()
 	return nil, "", domain.WrapError(domain.ErrSessionNotResumable, fmt.Sprintf("provider %q does not support session/resume or session/load", prov.ID), nil)
 }
 
@@ -623,6 +662,37 @@ func (r *Runner) cacheCatalog(providerID string, cat domain.ProviderCatalog) {
 	r.mu.Lock()
 	r.catalogs[providerID] = cat
 	r.mu.Unlock()
+	if r.store != nil {
+		_ = r.store.SaveProviderCatalog(context.Background(), providerID, cat)
+	}
+}
+
+// WarmEnabledProviders pre-warms the shared ACP process for each enabled and available provider
+// in the background, probing its catalog if not yet persisted.
+func (r *Runner) WarmEnabledProviders(ctx context.Context) {
+	summaries := r.cfg.ListProviderSummaries(false)
+	for _, s := range summaries {
+		if !s.Enabled || !s.Available {
+			continue
+		}
+		prov, ok := r.cfg.Provider(s.ID)
+		if !ok {
+			continue
+		}
+		needsCatalog := r.CachedCatalog(s.ID) == nil
+		r.wg.Add(1)
+		go func(p domain.ProviderConfig, probe bool) {
+			defer r.wg.Done()
+			warmCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			defer cancel()
+			cat, err := r.pool.WarmProvider(warmCtx, p, func() *acp.Client {
+				return acp.NewClient(r.store, r.bus, r.gate)
+			}, probe)
+			if err == nil && probe {
+				r.cacheCatalog(p.ID, cat)
+			}
+		}(prov, needsCatalog)
+	}
 }
 
 func (r *Runner) CachedCatalog(providerID string) *domain.ProviderCatalog {
