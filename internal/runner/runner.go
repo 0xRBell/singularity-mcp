@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -17,6 +18,8 @@ import (
 	"github.com/0xRBell/singularity-mcp/internal/events"
 	"github.com/0xRBell/singularity-mcp/internal/store"
 )
+
+const defaultMaxTurnContinuations = 3
 
 type CreateSessionParams struct {
 	ProviderID       string
@@ -42,8 +45,17 @@ type activeRunEntry struct {
 	runID     string
 	sessionID string
 	cancel    context.CancelFunc
+	cancelled atomic.Bool
 	handle    *acp.ProcessHandle
 	mu        sync.Mutex
+}
+
+func (a *activeRunEntry) markCancelled() {
+	a.cancelled.Store(true)
+}
+
+func (a *activeRunEntry) isCancelled(ctx context.Context) bool {
+	return a.cancelled.Load() || errors.Is(ctx.Err(), context.Canceled)
 }
 
 func (a *activeRunEntry) setHandle(h *acp.ProcessHandle) {
@@ -348,42 +360,79 @@ func (r *Runner) executeRun(
 		}
 	}
 
-	promptResp, err := handle.Conn.Prompt(ctx, acpsdk.PromptRequest{
-		SessionId: acpsdk.SessionId(acpSessID),
-		Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock(run.Prompt)},
-	})
-	// Flush buffered text/thought chunks before finishRun reads final output_text from SQLite.
-	handle.Client.ClearActiveSessionTurn(acpSessID)
-	if err != nil {
-		if errors.Is(ctx.Err(), context.Canceled) {
-			r.finishRun(sess.ID, run.ID, domain.RunCancelled, "cancelled", "", "")
+	promptText := run.Prompt
+	continuations := 0
+	maxContinuations := defaultMaxTurnContinuations
+	var lastUsage *acpsdk.Usage
+
+	for {
+		handle.Client.ResetTurnPass(acpSessID)
+
+		promptResp, err := handle.Conn.Prompt(ctx, acpsdk.PromptRequest{
+			SessionId: acpsdk.SessionId(acpSessID),
+			Prompt:    []acpsdk.ContentBlock{acpsdk.TextBlock(promptText)},
+		})
+		var stopReason string
+		if err != nil {
+			if entry.isCancelled(ctx) {
+				handle.Client.ClearActiveSessionTurn(acpSessID)
+				r.finishRun(sess.ID, run.ID, domain.RunCancelled, "cancelled", "", marshalUsage(lastUsage))
+				return
+			}
+			if !handle.IsDead() && isRequestCancelledRPCError(err) {
+				stopReason = string(acpsdk.StopReasonCancelled)
+			} else {
+				// Flush buffered text/thought chunks before finishRun reads final output_text from SQLite.
+				handle.Client.ClearActiveSessionTurn(acpSessID)
+				errMsg := err.Error()
+				if handle.IsDead() {
+					if tail := strings.TrimSpace(handle.StderrTail()); tail != "" {
+						errMsg = fmt.Sprintf("%s (stderr: %s)", errMsg, tail)
+					}
+					r.pool.EvictHandle(handle)
+				}
+				r.denyPendingPermissions(sess.ID, run.ID, domain.ReasonCancelled)
+				r.finishRun(sess.ID, run.ID, domain.RunFailed, "", errMsg, marshalUsage(lastUsage))
+				return
+			}
+		} else {
+			if promptResp.Usage != nil {
+				lastUsage = promptResp.Usage
+			}
+			stopReason = string(promptResp.StopReason)
+		}
+
+		if entry.isCancelled(ctx) {
+			handle.Client.ClearActiveSessionTurn(acpSessID)
+			r.finishRun(sess.ID, run.ID, domain.RunCancelled, "cancelled", "", marshalUsage(lastUsage))
 			return
 		}
-		errMsg := err.Error()
-		if handle.IsDead() {
-			if tail := strings.TrimSpace(handle.StderrTail()); tail != "" {
-				errMsg = fmt.Sprintf("%s (stderr: %s)", errMsg, tail)
+
+		handle.Client.FlushSessionTurn(acpSessID)
+		pass := handle.Client.SnapshotTurnPass(acpSessID)
+
+		shouldContinue, contReason := shouldAutoContinueTurn(stopReason, pass)
+		if !shouldContinue {
+			handle.Client.ClearActiveSessionTurn(acpSessID)
+			r.finishRun(sess.ID, run.ID, domain.RunCompleted, stopReason, "", marshalUsage(lastUsage))
+			return
+		}
+
+		if continuations >= maxContinuations {
+			handle.Client.ClearActiveSessionTurn(acpSessID)
+			if stopReason == string(acpsdk.StopReasonCancelled) {
+				errMsg := buildExhaustedContinuationError(contReason, pass, continuations)
+				r.finishRun(sess.ID, run.ID, domain.RunInterrupted, stopReason, errMsg, marshalUsage(lastUsage))
+				return
 			}
-			r.pool.EvictHandle(handle)
+			r.finishRun(sess.ID, run.ID, domain.RunCompleted, stopReason, "", marshalUsage(lastUsage))
+			return
 		}
-		r.denyPendingPermissions(sess.ID, run.ID, domain.ReasonCancelled)
-		r.finishRun(sess.ID, run.ID, domain.RunFailed, "", errMsg, "")
-		return
-	}
 
-	var usageJSON string
-	if promptResp.Usage != nil {
-		if raw, mErr := json.Marshal(promptResp.Usage); mErr == nil {
-			usageJSON = string(raw)
-		}
+		continuations++
+		promptText = buildContinuationPrompt(sess.PermissionPolicy, contReason, pass)
+		r.recordTurnContinuation(sess.ID, run.ID, continuations, maxContinuations, contReason, stopReason, pass)
 	}
-
-	stopReason := string(promptResp.StopReason)
-	if stopReason == "cancelled" || errors.Is(ctx.Err(), context.Canceled) {
-		r.finishRun(sess.ID, run.ID, domain.RunCancelled, stopReason, "", usageJSON)
-		return
-	}
-	r.finishRun(sess.ID, run.ID, domain.RunCompleted, stopReason, "", usageJSON)
 }
 
 func (r *Runner) acquireHandle(ctx context.Context, prov domain.ProviderConfig, sess domain.Session, isNewSession bool) (*acp.ProcessHandle, string, error) {
@@ -606,6 +655,7 @@ func (r *Runner) CancelRun(ctx context.Context, runID string) (domain.Run, error
 	r.mu.Unlock()
 
 	if entry != nil {
+		entry.markCancelled()
 		if h := entry.getHandle(); h != nil {
 			if sess, sErr := r.store.GetSession(ctx, run.SessionID); sErr == nil && sess.ACPSessionID != "" {
 				_ = h.Conn.Cancel(context.Background(), acpsdk.CancelNotification{
@@ -748,10 +798,202 @@ func (r *Runner) Shutdown() {
 	}
 	r.mu.Unlock()
 	for _, e := range entries {
+		e.markCancelled()
 		e.cancel()
 	}
 	r.wg.Wait()
 	r.pool.Close()
+}
+
+func marshalUsage(u *acpsdk.Usage) string {
+	if u == nil {
+		return ""
+	}
+	raw, err := json.Marshal(u)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func isRequestCancelledRPCError(err error) bool {
+	var reqErr *acpsdk.RequestError
+	return errors.As(err, &reqErr) && reqErr.Code == -32800
+}
+
+func hasPolicyDenial(pass acp.TurnPassSummary) bool {
+	for _, d := range pass.DeniedTools {
+		if d.Reason == domain.ReasonPolicy {
+			return true
+		}
+	}
+	return false
+}
+
+func shouldAutoContinueTurn(stopReason string, pass acp.TurnPassSummary) (bool, string) {
+	if stopReason == string(acpsdk.StopReasonCancelled) {
+		switch {
+		case hasPolicyDenial(pass):
+			return true, "unsolicited_cancel_after_policy_denial"
+		case len(pass.DeniedTools) > 0:
+			return true, "unsolicited_cancel_after_permission_denial"
+		case len(pass.FailedTools) > 0:
+			return true, "unsolicited_cancel_after_tool_failure"
+		default:
+			return true, "unsolicited_cancel"
+		}
+	}
+	if stopReason == string(acpsdk.StopReasonEndTurn) && pass.HadTrailingToolFailure && (len(pass.DeniedTools) > 0 || len(pass.FailedTools) > 0) {
+		switch {
+		case hasPolicyDenial(pass):
+			return true, "trailing_policy_denial"
+		case len(pass.DeniedTools) > 0:
+			return true, "trailing_permission_denial"
+		default:
+			return true, "trailing_tool_failure"
+		}
+	}
+	return false, ""
+}
+
+func summarizeToolNames(names []string) string {
+	seen := make(map[string]struct{}, len(names))
+	out := make([]string, 0, min(len(names), 3))
+	for _, n := range names {
+		trimmed := strings.TrimSpace(n)
+		if trimmed == "" {
+			continue
+		}
+		trimmed = truncateTitle(trimmed, 80)
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+		if len(out) >= 3 {
+			break
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+func deniedToolNames(pass acp.TurnPassSummary) []string {
+	names := make([]string, 0, len(pass.DeniedTools))
+	for _, d := range pass.DeniedTools {
+		names = append(names, d.ToolName)
+	}
+	return names
+}
+
+func failedToolNames(pass acp.TurnPassSummary) []string {
+	names := make([]string, 0, len(pass.FailedTools))
+	for _, f := range pass.FailedTools {
+		names = append(names, f.ToolName)
+	}
+	return names
+}
+
+func buildContinuationPrompt(policy domain.PermissionPolicy, reason string, pass acp.TurnPassSummary) string {
+	switch reason {
+	case "unsolicited_cancel_after_policy_denial", "trailing_policy_denial":
+		tools := summarizeToolNames(deniedToolNames(pass))
+		if tools == "" {
+			tools = "a disallowed tool"
+		}
+		if policy == domain.PolicyReadOnly {
+			return fmt.Sprintf(
+				"[System: Your previous turn stopped early after tool call(s) (%s) were denied by this session's \"read-only\" permission policy. Do NOT retry shell commands, file writes, or other disallowed/mutating tools. Continue from where you left off using only permitted read-only tools and complete your response to the user's request.]",
+				tools,
+			)
+		}
+		return fmt.Sprintf(
+			"[System: Your previous turn stopped early after tool call(s) (%s) were denied by this session's %q permission policy. Do NOT retry disallowed tools. Continue from where you left off using an allowed approach and complete your response to the user's request.]",
+			tools, policy,
+		)
+
+	case "unsolicited_cancel_after_permission_denial", "trailing_permission_denial":
+		tools := summarizeToolNames(deniedToolNames(pass))
+		if tools == "" {
+			tools = "a tool call"
+		}
+		denialReason := "denied"
+		if len(pass.DeniedTools) > 0 && pass.DeniedTools[0].Reason != "" {
+			denialReason = string(pass.DeniedTools[0].Reason)
+		}
+		return fmt.Sprintf(
+			"[System: Your previous turn stopped early after permission for %s was denied (%s). Do NOT retry that denied action. Continue from where you left off using an alternative approach if possible, or summarize your findings and note what was blocked.]",
+			tools, denialReason,
+		)
+
+	case "unsolicited_cancel_after_tool_failure", "trailing_tool_failure":
+		tools := summarizeToolNames(failedToolNames(pass))
+		if tools == "" {
+			tools = "one or more tool calls"
+		}
+		return fmt.Sprintf(
+			"[System: Your previous turn stopped early after tool call(s) (%s) failed or were interrupted. The user did not cancel the run. Continue from where you left off—retry or work around the failure as needed—and complete your response to the user's request.]",
+			tools,
+		)
+
+	default:
+		return "[System: Your previous turn was interrupted unexpectedly before completion (the user did not cancel the run). Continue from where you left off and complete your response to the user's request.]"
+	}
+}
+
+func buildExhaustedContinuationError(reason string, pass acp.TurnPassSummary, attempts int) string {
+	switch reason {
+	case "unsolicited_cancel_after_policy_denial":
+		tools := summarizeToolNames(deniedToolNames(pass))
+		if tools != "" {
+			return fmt.Sprintf("provider repeatedly aborted turn after permission policy denied %s (%d recovery attempts exhausted)", tools, attempts)
+		}
+		return fmt.Sprintf("provider repeatedly aborted turn after permission policy denial (%d recovery attempts exhausted)", attempts)
+	case "unsolicited_cancel_after_permission_denial":
+		return fmt.Sprintf("provider repeatedly aborted turn after tool permission denial (%d recovery attempts exhausted)", attempts)
+	case "unsolicited_cancel_after_tool_failure":
+		tools := summarizeToolNames(failedToolNames(pass))
+		if tools != "" {
+			return fmt.Sprintf("provider repeatedly aborted turn after tool failure (%s; %d recovery attempts exhausted)", tools, attempts)
+		}
+		return fmt.Sprintf("provider repeatedly aborted turn after tool failure (%d recovery attempts exhausted)", attempts)
+	default:
+		return fmt.Sprintf("provider aborted turn unexpectedly with stop_reason=cancelled (%d recovery attempts exhausted)", attempts)
+	}
+}
+
+func (r *Runner) recordTurnContinuation(
+	sessionID, runID string,
+	attempt, maxAttempts int,
+	reason, stopReason string,
+	pass acp.TurnPassSummary,
+) {
+	payload := map[string]any{
+		"status":       domain.RunRunning,
+		"event":        "auto_continue",
+		"attempt":      attempt,
+		"max_attempts": maxAttempts,
+		"reason":       reason,
+		"stop_reason":  stopReason,
+	}
+	if denied := deniedToolNames(pass); len(denied) > 0 {
+		payload["denied_tools"] = denied
+	}
+	if failed := failedToolNames(pass); len(failed) > 0 {
+		payload["failed_tools"] = failed
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	if ev, eErr := r.store.AppendRunEvent(context.Background(), domain.RunEvent{
+		RunID:       runID,
+		SessionID:   sessionID,
+		Kind:        domain.EventStatusChanged,
+		PayloadJSON: string(raw),
+		CreatedAt:   domain.NowUTC(),
+	}); eErr == nil {
+		r.bus.PublishRunEvent(ev)
+	}
 }
 
 func truncateTitle(s string, max int) string {

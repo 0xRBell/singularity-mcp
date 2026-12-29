@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -272,5 +273,180 @@ func TestExtractCatalogModelsAndEfforts(t *testing.T) {
 	}
 	if cat.EffortConfigID != "reasoning_effort" || cat.DefaultEffort != "high" || len(cat.Efforts) != 2 {
 		t.Fatalf("unexpected effort catalog: %+v", cat)
+	}
+}
+
+func TestClassifyToolCallPermission(t *testing.T) {
+	tests := []struct {
+		name string
+		tc   acpsdk.ToolCallUpdate
+		want domain.PermissionKind
+	}{
+		{
+			name: "mcp get_posts_by_ids classified as read",
+			tc: acpsdk.ToolCallUpdate{
+				Kind:     acpsdk.PatchSet(acpsdk.ToolKindOther),
+				Title:    acpsdk.PatchSet("X__get_posts_by_ids"),
+				RawInput: acpsdk.PatchSet(json.RawMessage(`{"variant":"MCPTool","tool_name":"X__get_posts_by_ids"}`)),
+			},
+			want: domain.PermRead,
+		},
+		{
+			name: "camelCase getPostsByIds classified as read",
+			tc: acpsdk.ToolCallUpdate{
+				Title: acpsdk.PatchSet("getPostsByIds"),
+			},
+			want: domain.PermRead,
+		},
+		{
+			name: "post_comment classified as write",
+			tc: acpsdk.ToolCallUpdate{
+				Kind:  acpsdk.PatchSet(acpsdk.ToolKindOther),
+				Title: acpsdk.PatchSet("github__post_comment"),
+			},
+			want: domain.PermWrite,
+		},
+		{
+			name: "create_post classified as write",
+			tc: acpsdk.ToolCallUpdate{
+				Title: acpsdk.PatchSet("X__create_post"),
+			},
+			want: domain.PermWrite,
+		},
+		{
+			name: "delete wins over get",
+			tc: acpsdk.ToolCallUpdate{
+				Title: acpsdk.PatchSet("get_and_delete_item"),
+			},
+			want: domain.PermWrite,
+		},
+		{
+			name: "substring get inside budget is not read",
+			tc: acpsdk.ToolCallUpdate{
+				Title: acpsdk.PatchSet("budget_custom"),
+			},
+			want: domain.PermOther,
+		},
+		{
+			name: "execute kind is shell",
+			tc: acpsdk.ToolCallUpdate{
+				Kind:  acpsdk.PatchSet(acpsdk.ToolKindExecute),
+				Title: acpsdk.PatchSet("Execute `go env`"),
+			},
+			want: domain.PermShell,
+		},
+		{
+			name: "x.ai meta read_only promotes unknown tool to read",
+			tc: acpsdk.ToolCallUpdate{
+				Kind:  acpsdk.PatchSet(acpsdk.ToolKindOther),
+				Title: acpsdk.PatchSet("custom_lookup_op"),
+				Meta: acpsdk.PatchSet(acpsdk.Meta{
+					"x.ai/tool": json.RawMessage(`{"read_only":true}`),
+				}),
+			},
+			want: domain.PermRead,
+		},
+		{
+			name: "meta read_only does not override explicit execute",
+			tc: acpsdk.ToolCallUpdate{
+				Kind:  acpsdk.PatchSet(acpsdk.ToolKindExecute),
+				Title: acpsdk.PatchSet("run_terminal_command"),
+				Meta: acpsdk.PatchSet(acpsdk.Meta{
+					"read_only": json.RawMessage(`true`),
+				}),
+			},
+			want: domain.PermShell,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ClassifyToolCallPermission(tc.tc); got != tc.want {
+				t.Fatalf("ClassifyToolCallPermission() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestTurnPassFailureTracking(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = st.Close() }()
+
+	bus := events.NewBus()
+	gate := NewPermissionGate(200 * time.Millisecond)
+	client := NewClient(st, bus, gate)
+	defer client.Close()
+
+	cwd, _ := ValidateCwd(t.TempDir(), nil)
+	now := domain.NowUTC()
+	sessID := domain.NewID()
+	runID := domain.NewID()
+	_ = st.CreateSession(ctx, domain.Session{
+		ID: sessID, ProviderID: "grok", Cwd: cwd, Title: "t", PermissionPolicy: domain.PolicyReadOnly, Status: domain.SessionRunning, CreatedAt: now, UpdatedAt: now,
+	})
+	_ = st.CreateRun(ctx, domain.Run{
+		ID: runID, SessionID: sessID, Prompt: "p", Status: domain.RunRunning, StartedAt: now,
+	})
+
+	acpSess := "acp-pass-1"
+	client.SetActiveSessionTurn(ctx, acpSess, sessID, runID, cwd, domain.PolicyReadOnly)
+
+	// Denied permission marks trailing tool failure.
+	_, _ = client.RequestPermission(ctx, acpsdk.RequestPermissionRequest{
+		SessionId: acpsdk.SessionId(acpSess),
+		ToolCall: acpsdk.ToolCallUpdate{
+			Title: acpsdk.PatchSet("Execute `ls`"),
+			Kind:  acpsdk.PatchSet(acpsdk.ToolKindExecute),
+		},
+		Options: []acpsdk.PermissionOption{
+			{OptionId: "reject-once", Name: "Reject", Kind: acpsdk.PermissionOptionKindRejectOnce},
+		},
+	})
+	// Failed tool update with toolNotRun metadata records failed tool.
+	_ = client.SessionUpdate(ctx, acpsdk.SessionNotification{
+		SessionId: acpsdk.SessionId(acpSess),
+		Update: acpsdk.SessionUpdate{
+			ToolCallUpdate: &acpsdk.SessionToolCallUpdate{
+				ToolCallId: "tc-1",
+				Title:      acpsdk.PatchSet("run_terminal_command"),
+				Status:     acpsdk.PatchSet(acpsdk.ToolCallStatusFailed),
+				Meta:       acpsdk.PatchSet(acpsdk.Meta{"toolNotRun": json.RawMessage(`"rejected"`)}),
+			},
+		},
+	})
+
+	snap := client.SnapshotTurnPass(acpSess)
+	if !snap.HadTrailingToolFailure || len(snap.DeniedTools) != 1 || len(snap.FailedTools) != 1 {
+		t.Fatalf("unexpected pass snapshot after failure: %+v", snap)
+	}
+
+	// Whitespace-only text does NOT clear HadTrailingToolFailure.
+	_ = client.SessionUpdate(ctx, acpsdk.SessionNotification{
+		SessionId: acpsdk.SessionId(acpSess),
+		Update:    acpsdk.UpdateAgentMessageText("  \n "),
+	})
+	if !client.SnapshotTurnPass(acpSess).HadTrailingToolFailure {
+		t.Fatal("expected whitespace-only chunk not to clear HadTrailingToolFailure")
+	}
+
+	// Non-empty assistant text clears HadTrailingToolFailure.
+	_ = client.SessionUpdate(ctx, acpsdk.SessionNotification{
+		SessionId: acpsdk.SessionId(acpSess),
+		Update:    acpsdk.UpdateAgentMessageText("Continuing with read-only audit."),
+	})
+	snap = client.SnapshotTurnPass(acpSess)
+	if snap.HadTrailingToolFailure || !snap.HadAssistantText {
+		t.Fatalf("expected non-empty text to clear HadTrailingToolFailure, got %+v", snap)
+	}
+
+	// ResetTurnPass clears prior pass tracking.
+	client.ResetTurnPass(acpSess)
+	snap = client.SnapshotTurnPass(acpSess)
+	if snap.HadTrailingToolFailure || snap.HadAssistantText || len(snap.DeniedTools) != 0 || len(snap.FailedTools) != 0 {
+		t.Fatalf("expected clean snapshot after ResetTurnPass, got %+v", snap)
 	}
 }
